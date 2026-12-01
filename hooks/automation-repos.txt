@@ -1,0 +1,11 @@
+# 自動化の対象のリポジトリ（1 行に owner/repo。# から後と空行は無視。大文字・小文字は区別しない）
+#
+# ここに書いたリポジトリだけ、安全フック（guard-bash.sh）が次を許す：
+#   - 今の作業ブランチ（feature/・fix/・docs/）を同じ名前で push する（確認なし）
+#   - 向き先（--base）に develop か main を明示した PR の作成（確認なし）
+#   - 条件を満たす develop 向けの PR の、Claude によるマージ（条件は guard-bash.sh の merge_gate）
+# main へのマージと、CI・安全設定を変える PR のマージは、ここに書いてもユーザーが行う。
+#
+# 足すときは、そのリポジトリで「develop へのマージを人の目を通さずに行ってよいか」を決めてから。
+
+kip2/a-equal-b-solutions # 2026-11-19 追加（A=B 解答集。MVP を自動で回すため）
