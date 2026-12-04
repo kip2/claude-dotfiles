@@ -7,7 +7,7 @@ Claude Code の個人設定（`~/.claude`）のうち、残しておきたいも
 | ファイル | 内容 |
 |---|---|
 | `CLAUDE.md` | すべてのプロジェクトで読み込まれる全体の指示（作業の進め方・Orca での運用ルール） |
-| `SOUL.md` | 会話の口調だけを決めるキャラクター設定（のじゃ口調の老兵）。`CLAUDE.md` から読み込む |
+| `output-styles/` | 会話の口調（出力スタイル）。`noja.md`（のじゃ口調の老兵）、`yukari.md`（結月ゆかり風）。使う口調は `settings.json` の `outputStyle` で決める |
 | `settings.json` | 権限ルール・サンドボックス・フックなどの設定 |
 | `keybindings.json` | キーボードショートカット |
 | `hooks/` | 危険なコマンドを止める安全フック（`guard-bash.sh` ほか） |
@@ -37,3 +37,12 @@ git clone https://github.com/kip2/claude-dotfiles.git ~/claude-dotfiles
   先のパスが存在しない・git のリポジトリでない・`~` や `$X` を含んで展開できないときも止める。
   `rebase` は権限ルールの確認（ask）を外しているので、この判定が守りになる。
 - `hooks/automation-repos.txt` は自分のリポジトリ名を前提にしている。使い回すときは書き換えること。
+
+## 口調の切り替え
+
+- 全部の PC で使う口調は、`settings.json` の `"outputStyle"` に書く（今は `noja`）
+- Claude Code の中では `/config` の Output style で選び直せる
+- 一部だけ変えたいときは、リポジトリに入らないファイルで上書きする
+  - そのプロジェクトだけ: プロジェクトの `.claude/settings.local.json` に `"outputStyle": "<名前>"`
+  - その 1 回の起動だけ: `claude --settings '{"outputStyle":"<名前>"}'`
+- 口調を足すときは `output-styles/<名前>.md` を置く。先頭に `name`・`description`・`keep-coding-instructions: true` を書く
