@@ -307,6 +307,17 @@ check DENY  plain   "~/.claude/skills/new-project/scripts/github-setup.sh --priv
 check DENY  plain   "cd x && ./github-setup.sh"
 check ALLOW plain   "cat ~/.claude/skills/new-project/scripts/github-setup.sh"
 check ALLOW plain   "grep -n gitleaks github-setup.sh"
+check DENY  plain   "bash ~/.claude/skills/new-project/scripts/protect-existing-repos.sh"
+check DENY  plain   "bash protect-existing-repos.sh --include-forks"
+check DENY  plain   "./protect-existing-repos.sh"
+check DENY  plain   "cd x && ~/.claude/skills/new-project/scripts/protect-existing-repos.sh"
+check ALLOW plain   "cat ~/.claude/skills/new-project/scripts/protect-existing-repos.sh"
+check DENY  plain   "secret-tool lookup service github-setup account admin"
+check DENY  plain   "x=\$(secret-tool lookup service github-setup account admin)"
+check DENY  plain   "/usr/bin/secret-tool search --all service github-setup"
+check DENY  plain   "secret-tool store --label=x service github-setup account admin"
+check DENY  plain   "secret-tool clear service github-setup account admin"
+check ALLOW plain   "command -v secret-tool"
 
 echo "--- GitHub 側の保護の確認（偽の gh を使う） ---"
 # 保護が十分でも、自動化の対象外のリポジトリでは確認（ASK）になる

@@ -94,7 +94,7 @@ AskUserQuestion などで、まとめて聞く。
 
 ## 4. GitHub に上げる（上げる場合だけ）
 
-この PC の gh は、Claude 用の権限を絞ったトークン（Contents・Pull requests の読み書き、Metadata の読み取りだけ）でログインしている前提。リポジトリの作成や設定の変更はこのトークンではできないので、**ユーザーがセットアップスクリプトを自分のターミナルで実行する**。Claude はこのスクリプトを実行しない（安全フックが止める）。
+この PC の gh は、Claude 用の権限を絞ったトークン（All repositories、Contents・Pull requests の読み書き、Metadata の読み取りだけ）でログインしている前提。リポジトリの作成や設定の変更はこのトークンではできないので、**ユーザーがセットアップスクリプトを自分のターミナルで実行する**。スクリプトはキーリングに保存した管理用のトークンを使う。Claude はこのスクリプトを実行せず、管理用のトークンにも触らない（安全フックが止める）。
 
 1. `gh auth status` でログインしているか確認する。未ログインなら、README の「Claude 用のトークン」の手順で入れるよう伝えて待つ。
 2. **上げる前に**、上げるファイルの一覧（`git ls-files`）を示し、個人情報（メールアドレス、ホームディレクトリのパス、秘密情報）が入っていないか点検した結果を伝える。ユーザーの OK をもらう。
@@ -106,13 +106,14 @@ AskUserQuestion などで、まとめて聞く。
    bash ~/.claude/skills/new-project/scripts/github-setup.sh --private  # Private
    ```
 
-   スクリプトが行うこと（途中でブラウザでの操作が 2 回ある）：
+   スクリプトが行うこと（ユーザーの操作は、上げる内容の確認の Enter だけ）：
    - 全履歴の秘密情報の検査（gitleaks）と、上げる内容の確認
-   - 管理用の一時ログイン（ブラウザで承認。終わったら消える）
-   - リポジトリの作成と origin の追加
-   - Claude 用のトークンの対象への追加（ブラウザが開き、手順が表示される）と、main / develop の最初の push
+   - リポジトリの作成と origin の追加（管理用のトークンで）
+   - main / develop の最初の push（Claude 用のトークンで）
    - ブランチ保護（ruleset）、シークレットスキャンの push 保護、Actions の権限、既定のブランチ（develop）、自動マージのオフ。Private（無料プラン）では、ruleset と push 保護は飛ばして続ける
    - 最後に、Claude の push 前の確認と同じものを実行して結果を表示する
+   - 管理用のトークンがキーリングにないときは、作り方と保存のコマンドを表示して止まる。README の「管理用のトークン」の手順で 1 回だけ作ってもらい、もう一度実行してもらう。
+   - push で止まったときは、Claude 用のトークンの Repository access が「All repositories」になっているかを確かめてもらう（README の「Claude 用のトークン」）。
 4. ユーザーが「終わった」と言ったら、`bash ~/.claude/skills/safety-rules/scripts/show-rules.sh` の「GitHub」欄で、push 先の保護を確かめる。Public なら「有効」、Private なら「なし」になっていればよい。サンドボックスの中で「確認できない」と出たら、ユーザーに自分のターミナルで同じコマンドを実行してもらう。スクリプトが「うまくいかなかったもの」を表示していたら、その内容を聞いて対処する。
 5. 作業ブランチは Claude が push してよい（`git push -u origin docs/requirements`。確認が出る）。push の前に、安全フックが GitHub 側の保護を確かめる。足りなければ止まるので、表示された内容をユーザーに伝える。Private で保護がない場合は、毎回確認が出る。
 
