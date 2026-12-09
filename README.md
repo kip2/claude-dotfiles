@@ -7,7 +7,7 @@ Claude Code の個人設定（`~/.claude`）のうち、残しておきたいも
 | ファイル | 内容 |
 |---|---|
 | `CLAUDE.md` | すべてのプロジェクトで読み込まれる全体の指示（作業の進め方・Orca での運用ルール） |
-| `output-styles/` | 会話の口調（出力スタイル）。`noja.md`（のじゃ口調の老兵）、`yukari.md`（結月ゆかり風）。使う口調は `settings.json` の `outputStyle` で決める |
+| `output-styles/` | 会話の口調（出力スタイル）。`noja.md`（のじゃ口調の老兵）、`yukari.md`（結月ゆかり風）、`hibiki.md`（艦これの響風）、`ump45.md`（ドルフロの UMP45 風）、`ninja.md`（忍殺語風）。使う口調は `settings.json` の `outputStyle` で決める |
 | `settings.json` | 権限ルール・サンドボックス・フックなどの設定 |
 | `keybindings.json` | キーボードショートカット |
 | `hooks/` | 危険なコマンドを止める安全フック（`guard-bash.sh` ほか） |
