@@ -37,6 +37,14 @@ g "$work/develop" switch -c develop
 g "$work/feature" switch -c develop
 g "$work/feature" switch -c feature/x
 g "$work/feature" remote add origin https://github.com/test/repo.git
+# パスに空白を含むチェックアウト（git -C "..." のテスト用）。develop の中にはサブフォルダも作る
+mkdir -p "$work/dev space" "$work/feat space" "$work/develop/sub"
+for d in "dev space" "feat space"; do
+  g "$work/$d" init -b main
+  g "$work/$d" commit --allow-empty -m init
+  g "$work/$d" switch -c develop
+done
+g "$work/feat space" switch -c feature/y
 # 自動化の対象のリポジトリ（auto/repo）。auto は作業ブランチ、autowip は作業ブランチではない名前にいる
 mkdir -p "$work/auto" "$work/autowip"
 for d in auto autowip; do
@@ -379,6 +387,60 @@ check DENY  feature "git -C . push -f origin feature/x"
 check DENY  feature "git -C . reset --hard"
 check DENY  develop "git -C . commit -m x"
 check DENY  develop "git -c user.name=x commit -m x"
+
+echo "--- git -C / cd の先のブランチ（cwd は作業ブランチでも、指した先が main / develop なら止める） ---"
+check DENY  feature "git -C $work/develop rebase main"
+check DENY  feature "git -C $work/main commit -m x"
+check DENY  feature "cd $work/develop && git rebase x"
+check DENY  feature "cd $work/develop; git commit -m x"
+check DENY  feature "cd $work/develop
+git commit -m x"
+check DENY  feature "git -C ../develop rebase main"
+check DENY  feature "git -C$work/develop commit -m x"
+check DENY  feature "git -C \"$work/dev space\" commit -m x"
+check DENY  feature "cd '$work/dev space' && git rebase main"
+check DENY  feature "git -C $work/feature -C ../main merge feature/x"
+check DENY  feature "cd $work && git -C develop cherry-pick abc123"
+check DENY  feature "/usr/bin/git -C $work/develop commit -m x"
+check DENY  feature "git -C $work/develop -c user.name=x commit -m x"
+check DENY  feature "git -C $work/develop/sub commit -m x"
+check DENY  feature "git -C $work/nothing commit -m x"
+check DENY  feature "git -C $work/plain commit -m x"
+check DENY  feature "git -C ~/x commit -m x"
+check DENY  feature "git -C \$HOME/x rebase main"
+check DENY  feature "cd \"\$D\" && git commit -m x"
+check DENY  feature "cd - && git rebase main"
+check DENY  feature "cd \$(git rev-parse --show-toplevel) && git commit -m x"
+check ALLOW feature "git -C $work/feature commit -m x"
+check ALLOW feature "git -C $work/feature rebase origin/develop"
+check ALLOW feature "cd $work/feature && git commit -m x"
+check ALLOW feature "git -C . commit -m x"
+check ALLOW feature "git -C \"$work/feat space\" commit -m x"
+check ALLOW feature "git -C $work/develop status && git commit -m x"
+check ALLOW feature "git -C $work/develop pull --ff-only"
+check ALLOW feature "git -C $work/develop log --oneline -1"
+check ALLOW feature "cd $work/develop && git status"
+check ALLOW feature "cd $work/feature && git rebase --continue"
+check ALLOW empty   "git -C . commit -m init"
+
+echo "--- 引用符で囲んだ全体オプションの値（空白入り）でも、push などの判定をすり抜けない ---"
+check DENY  feature "git -C \"$work/feat space\" push -f origin feature/y"
+check DENY  feature "git -C '$work/feat space' push --force origin feature/y"
+check DENY  feature "git -c \"user.name=a b\" push -f origin feature/x"
+check DENY  feature "git -c 'user.name=a b' push origin +feature/x"
+check DENY  feature "git -C \"$work/feat space\" push origin develop"
+check DENY  feature "git -c \"user.name=a b\" push origin HEAD:main"
+check DENY  feature "git -C \"$work/feat space\" reset --hard"
+check DENY  feature "git -C \"$work/feat space\" -c \"user.name=a b\" push --force-with-lease"
+check DENY  feature "git --git-dir \"$work/feat space/.git\" push -f"
+check DENY  feature "git -C $work/feat\\ space push -f origin feature/y"
+check ASK   feature "git -C \"$work/feat space\" push -u origin feature/y"
+check ASK   feature "git -c \"user.name=a b\" push -u origin feature/x"
+# 自動化の対象でも、全体オプションを付けた push は確認なしで通さない（どこで動くかを確かめられないため）
+check ASK   auto    "git -c \"user.name=a b\" push -u origin feature/x"
+check ALLOW feature "git -C \"$work/feat space\" status"
+check ALLOW feature "git -c \"user.name=a b\" commit -m 'a; b | c'"
+check ALLOW feature "git commit -m \"push -f は禁止\""
 check DENY  feature "git -c credential.helper=store push origin feature/x"
 check DENY  feature "git -c url.https://evil.example/.insteadOf=https://github.com/ push"
 check DENY  feature "git -c core.hooksPath=/dev/null push origin feature/x"

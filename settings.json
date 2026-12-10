@@ -131,11 +131,8 @@
     ],
     "ask": [
       "Bash(rm *)",
-      "Bash(git rm *)",
-      "Bash(git branch -d *)",
       "Bash(git checkout -- *)",
       "Bash(git restore *)",
-      "Bash(git rebase *)",
       "Bash(git stash drop *)",
       "Bash(git stash clear *)",
       "Bash(git config *)",

@@ -19,17 +19,46 @@ set -euo pipefail
 
 input="$(cat)"
 cmd="$(jq -r '.tool_input.command // ""' <<<"$input")"
+raw_cmd="$cmd" # 正規化する前のコマンド（git -C / cd の先のパスを、引用符を考えて読むため）
 cwd="$(jq -r '.cwd // ""' <<<"$input")"
 [ -d "$cwd" ] || cwd="$PWD"
 
 # 判定の前にコマンドを正規化する（すり抜けへの備え。docs/design.md の 6.11）
 #   flat: 引用符・バックスラッシュとコマンドのパスを取り除く  "gh" / g''h / /usr/bin/gh → gh
 #   cmd : さらに git の全体オプションを取り除く  git -C dir / -c x=y / --no-pager push → git push
-flat="$(printf '%s' "$cmd" | tr -d "\"'\\\\" \
-  | sed -E 's#(^|[;&|(`[:space:]])[^[:space:];&|(`]*/(gh|git)([[:space:];&|)`]|$)#\1\2\3#g')"
-cmd="$(printf '%s' "$flat" | sed -E -e ':a' \
-  -e 's/(^|[;&|(`[:space:]])git[[:space:]]+(-[Cc][[:space:]]*[^[:space:];&|]+|--(git-dir|work-tree|namespace|config-env)([[:space:]]+|=)[^[:space:];&|]+|--[a-z-]+(=[^[:space:];&|]*)?|-[pP])([[:space:]]|$)/\1git\6/' \
-  -e 'ta')"
+#   cmd2: 引用符の中・バックスラッシュの後の空白と ; & | を _ にしてから、cmd と同じ正規化をしたもの。
+#         git -C "/a b" push -f や git -c "x=a b" push -f は、cmd だと「git b push -f」になり
+#         push の判定をすり抜けるため、cmd2 でも判定する（has は cmd と cmd2 のどちらかに当たれば当たる）。
+#         cmd は残すので、引用符の中に書いた危険な操作（bash -c "sudo …" など）はこれまでどおり止まる
+strip_git_globals() {
+  sed -E -e ':a' \
+    -e 's/(^|[;&|(`[:space:]])git[[:space:]]+(-[Cc][[:space:]]*[^[:space:];&|]+|--(git-dir|work-tree|namespace|config-env)([[:space:]]+|=)[^[:space:];&|]+|--[a-z-]+(=[^[:space:];&|]*)?|-[pP])([[:space:]]|$)/\1git\6/' \
+    -e 'ta'
+}
+strip_cmd_paths() { sed -E 's#(^|[;&|(`[:space:]])[^[:space:];&|(`]*/(gh|git)([[:space:];&|)`]|$)#\1\2\3#g'; }
+glue_quoted() { # 引用符の中とバックスラッシュの後の空白・区切りを _ にして、引用符とバックスラッシュを取り除く
+  local s="$1" n=${#1} i=0 c q="" out=""
+  while [ "$i" -lt "$n" ]; do
+    c="${s:i:1}"
+    if [ -n "$q" ]; then
+      if [ "$c" = "$q" ]; then q=""
+      elif [ "$q" = '"' ] && [ "$c" = '\' ]; then i=$((i + 1)); c="${s:i:1}"; case "$c" in [[:space:]] | ';' | '&' | '|') out+="_" ;; *) out+="$c" ;; esac
+      else case "$c" in [[:space:]] | ';' | '&' | '|') out+="_" ;; *) out+="$c" ;; esac
+      fi
+    else
+      case "$c" in
+        "'" | '"') q="$c" ;;
+        '\') i=$((i + 1)); c="${s:i:1}"; case "$c" in [[:space:]] | ';' | '&' | '|') out+="_" ;; *) out+="$c" ;; esac ;;
+        *) out+="$c" ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+flat="$(printf '%s' "$cmd" | tr -d "\"'\\\\" | strip_cmd_paths)"
+cmd2="$(glue_quoted "$cmd" | strip_cmd_paths | strip_git_globals)"
+cmd="$(printf '%s' "$flat" | strip_git_globals)"
 
 FOLDER_MSG='フォルダや複数ファイルの削除はユーザーが行う。消す候補ごとに、ファイル数・サイズ・git で管理しているか・コミットしていない変更があるかを示し、削除コマンドをユーザーに渡すこと'
 
@@ -56,7 +85,7 @@ ask() {
   exit 0
 }
 
-has() { printf '%s' "$cmd" | grep -Eq -- "$1"; }
+has() { printf '%s' "$cmd" | grep -Eq -- "$1" || printf '%s' "$cmd2" | grep -Eq -- "$1"; }
 check() { if has "$1"; then deny "$2"; fi; }
 check_del() { if has "$1"; then deny "$2。$FOLDER_MSG"; fi; }
 
@@ -167,6 +196,150 @@ if [ "$branch" = "main" ] || [ "$branch" = "develop" ]; then
   if has 'git[[:space:]]+commit([[:space:]]|$)' && git -C "$cwd" rev-parse --verify -q HEAD >/dev/null 2>&1; then
     deny "いま $branch ブランチにいるため commit は禁止。$PROTECT_MSG"
   fi
+fi
+
+# ---- git -C <パス> / cd <パス> の先が main / develop のときも、commit・取り込みを止める ----
+# 上の判定は cwd（セッションの作業フォルダ）しか見ないため、
+#   git -C <main のチェックアウト> rebase ... / cd <develop のチェックアウト> && git commit ...
+# のように別の場所を指すと、すり抜けてしまう。ここではコマンドを引用符を考えて単語に分け、
+# git -C と cd（pushd）で指した場所のブランチを、cwd を起点に解いて確かめる。
+# パスが存在しない・ブランチが読めない・~ や $X が入っていて展開できないときは、安全側に倒して止める。
+TARGET_SUB_RE='^(commit|merge|cherry-pick|revert|am|rebase)$'
+
+# raw_cmd を単語に分ける。TOKS に単語、TBAD に「展開できないもの（$ ` ~ を含む）か」を入れる。
+# ; & | ( ) と改行は区切り（";"、TBAD は S）にする
+tokenize() {
+  local s="$1" n=${#1} i=0 c cur="" has=0 bad=0 q=""
+  TOKS=(); TBAD=()
+  while [ "$i" -lt "$n" ]; do
+    c="${s:i:1}"
+    if [ "$q" = "'" ]; then
+      if [ "$c" = "'" ]; then q=""; else cur+="$c"; fi
+    elif [ "$q" = '"' ]; then
+      case "$c" in
+        '"') q="" ;;
+        '\') i=$((i + 1)); cur+="${s:i:1}" ;;
+        '$' | '`') bad=1; cur+="$c" ;;
+        *) cur+="$c" ;;
+      esac
+    else
+      case "$c" in
+        "'" | '"') q="$c"; has=1 ;;
+        '\') i=$((i + 1)); [ "${s:i:1}" = $'\n' ] || { cur+="${s:i:1}"; has=1; } ;;
+        ' ' | $'\t')
+          if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); fi
+          cur=""; has=0; bad=0 ;;
+        $'\n' | ';' | '&' | '|' | '(' | ')')
+          if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); fi
+          cur=""; has=0; bad=0
+          TOKS+=(";"); TBAD+=(S) ;;
+        '$' | '`') bad=1; cur+="$c"; has=1 ;;
+        '~') [ "$has" = 1 ] || bad=1; cur+="$c"; has=1 ;;
+        *) cur+="$c"; has=1 ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); fi
+}
+
+# 相対パスを基準のフォルダから解く
+resolve_dir() { case "$2" in /*) printf '%s' "$2" ;; *) printf '%s/%s' "$1" "$2" ;; esac; }
+
+# guard_target <フォルダ> <展開できないなら 1> <サブコマンド> <コマンドに書かれたパス>
+guard_target() {
+  local d="$1" u="$2" sub="$3" shown="$4" b="" hn
+  local why="git -C / cd の先（$shown）"
+  [ "$u" = 1 ] && deny "$why は ~ や変数を含み展開できないため、ブランチを確かめられない。$sub を止めた。パスを展開して書くこと。$PROTECT_MSG"
+  [ -d "$d" ] || deny "$why のフォルダがないため、ブランチを確かめられない。$sub を止めた。$PROTECT_MSG"
+  git -C "$d" rev-parse --git-dir >/dev/null 2>&1 \
+    || deny "$why が git のリポジトリでないため、ブランチを確かめられない。$sub を止めた。$PROTECT_MSG"
+  b="$(git -C "$d" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  if [ -z "$b" ]; then # HEAD が切り離されている：rebase の途中なら、rebase しているブランチを見る
+    for hn in rebase-merge/head-name rebase-apply/head-name; do
+      hn="$(git -C "$d" rev-parse --git-path "$hn" 2>/dev/null || true)"
+      case "$hn" in /*) ;; *) hn="$d/$hn" ;; esac
+      if [ -f "$hn" ]; then b="$(sed 's#^refs/heads/##' "$hn")"; break; fi
+    done
+  fi
+  if [ "$b" = "main" ] || [ "$b" = "develop" ]; then
+    # コミットが 1 つもないリポジトリの最初のコミットだけは許可（上の cwd の判定と同じ）
+    if [ "$sub" = commit ] && ! git -C "$d" rev-parse --verify -q HEAD >/dev/null 2>&1; then return 0; fi
+    if [ "$sub" = commit ]; then
+      deny "$why は $b ブランチのため commit は禁止。$PROTECT_MSG"
+    fi
+    deny "$why は $b ブランチのため、merge / cherry-pick / revert / am / rebase は禁止。$PROTECT_MSG"
+  fi
+}
+
+# 1 つの区切り（; && など）の中の単語を見る。cd なら今いる場所を動かし、git なら行き先を確かめる
+TGT_DIR="$cwd"; TGT_BAD=0; TGT_MOVED=0
+check_segment() {
+  local -a w=("${SEG_W[@]}") f=("${SEG_F[@]}")
+  local n=${#w[@]} k=0 base d u moved sub
+  # 前に付く VAR=x や command / env などは読み飛ばす
+  while [ "$k" -lt "$n" ]; do
+    case "${w[k]}" in
+      command | builtin | env | exec | nice | nohup | time | '{' | '}' | '!' | then | do | else | if | while | until) k=$((k + 1)) ;;
+      *) if [[ "${w[k]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then k=$((k + 1)); else break; fi ;;
+    esac
+  done
+  [ "$k" -lt "$n" ] || return 0
+  base="${w[k]##*/}"
+  case "$base" in
+    cd | pushd)
+      k=$((k + 1))
+      while [ "$k" -lt "$n" ] && [[ "${w[k]}" =~ ^-[LPe@]+$ ]]; do k=$((k + 1)); done
+      TGT_MOVED=1
+      if [ "$k" -ge "$n" ]; then TGT_DIR="${HOME:-/}"; TGT_BAD=0; return 0; fi
+      if [ "${f[k]}" = 1 ] || [ "${w[k]}" = "-" ]; then TGT_BAD=1; TGT_SHOWN="${w[k]}"; return 0; fi
+      case "${w[k]}" in /*) TGT_BAD=0 ;; esac
+      TGT_DIR="$(resolve_dir "$TGT_DIR" "${w[k]}")"; TGT_SHOWN="${w[k]}"
+      ;;
+    git)
+      d="$TGT_DIR"; u="$TGT_BAD"; moved="$TGT_MOVED"; shown="${TGT_SHOWN:-$d}"; sub=""
+      k=$((k + 1))
+      while [ "$k" -lt "$n" ]; do
+        case "${w[k]}" in
+          -C)
+            k=$((k + 1)); moved=1; shown="${w[k]:-}"
+            if [ "${f[k]:-0}" = 1 ]; then u=1; else
+              case "${w[k]:-}" in /*) u=0 ;; esac
+              d="$(resolve_dir "$d" "${w[k]:-}")"
+            fi ;;
+          -C?*)
+            moved=1; shown="${w[k]#-C}"
+            if [ "${f[k]}" = 1 ]; then u=1; else
+              case "$shown" in /*) u=0 ;; esac
+              d="$(resolve_dir "$d" "$shown")"
+            fi ;;
+          -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix) k=$((k + 1)) ;;
+          -*) ;;
+          *) sub="${w[k]}"; break ;;
+        esac
+        k=$((k + 1))
+      done
+      if [ "$moved" = 1 ] && [[ "$sub" =~ $TARGET_SUB_RE ]]; then
+        guard_target "$d" "$u" "$sub" "$shown"
+      fi
+      ;;
+  esac
+}
+
+# 引用符で囲んだ空白入りのパス（git -C "/a b" commit）は正規化した cmd では読めないので、
+# git を含むコマンドはすべて単語に分けて調べる
+if printf '%s' "$flat" | grep -Eq '(^|[^[:alnum:]_.-])git([^[:alnum:]_.-]|$)'; then
+  tokenize "$raw_cmd"
+  SEG_W=(); SEG_F=(); TGT_SHOWN=""
+  for idx in "${!TOKS[@]}"; do
+    if [ "${TBAD[idx]}" = S ]; then
+      [ "${#SEG_W[@]}" -eq 0 ] || check_segment
+      SEG_W=(); SEG_F=()
+    else
+      SEG_W+=("${TOKS[idx]}"); SEG_F+=("${TBAD[idx]}")
+    fi
+  done
+  [ "${#SEG_W[@]}" -eq 0 ] || check_segment
 fi
 
 # ---- GitHub 側の保護の確認: push / PR 作成の前に、main / develop の保護が有効かを確かめる ----
@@ -322,7 +495,7 @@ fi
 if has 'git[[:space:]]+push([[:space:]]|$)'; then
   # git push [オプション] [リモート] … の、最初のオプションでない語をリモートとみなす
   push_target=""
-  read -ra words <<<"$(printf '%s' "$cmd" | grep -Eo 'git[[:space:]]+push([[:space:]][^;&|]*)?' | head -1)"
+  read -ra words <<<"$(printf '%s\n%s' "$cmd" "$cmd2" | grep -Eo 'git[[:space:]]+push([[:space:]][^;&|]*)?' | head -1)"
   for w in "${words[@]:2}"; do
     case "$w" in -*) ;; *) push_target="$w"; break ;; esac
   done
