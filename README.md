@@ -32,4 +32,8 @@ git clone https://github.com/kip2/claude-dotfiles.git ~/claude-dotfiles
 ## 注意
 
 - `settings.json` の hooks には、Orca が自動で書き足すコマンドが含まれる。Orca を入れ直すと書き換わることがある。
+- `hooks/guard-bash.sh` は、main / develop での commit・merge・cherry-pick・revert・am・rebase を止める。
+  ブランチは、セッションの作業フォルダ（`cwd`）に加えて、コマンドの中の `git -C <パス>` と `cd <パス>` の先でも確かめる。
+  先のパスが存在しない・git のリポジトリでない・`~` や `$X` を含んで展開できないときも止める。
+  `rebase` は権限ルールの確認（ask）を外しているので、この判定が守りになる。
 - `hooks/automation-repos.txt` は自分のリポジトリ名を前提にしている。使い回すときは書き換えること。

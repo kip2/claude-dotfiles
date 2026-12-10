@@ -19,7 +19,7 @@
 
 1. **開始**: `git fetch` してから `orca worktree create --name <作業名> --base-branch main` でワークツリーを作る。
 2. **作業**: そのワークツリーの中で変更・テスト・commit する。
-   - 安全フックは「セッションの作業フォルダのブランチ」で main / develop かを判断する。本体（main）から `cd` や `git -C` でワークツリーを操作すると commit・rebase が止められるので、セッションごとワークツリーに入って作業する（Claude Code なら `EnterWorktree` に path を渡し、戻るときは `ExitWorktree` の keep）。
+   - 安全フックは「セッションの作業フォルダのブランチ」に加えて、コマンドの `git -C <パス>` と `cd <パス>` の先のブランチでも main / develop かを判断する（先が main / develop、またはパスが読めないと commit・rebase などを止める）。本体（main）から `cd` や `git -C` でワークツリーを操作すると commit・rebase が止められるので、セッションごとワークツリーに入って作業する（Claude Code なら `EnterWorktree` に path を渡し、戻るときは `ExitWorktree` の keep）。
    - commit の前に `git config user.email` が GitHub の noreply アドレスになっているか確かめる。非公開のメールアドレスのままだと push が拒否される（拒否されたら `git commit --amend --no-edit --reset-author` で作者を付け替える）。
 3. **PR の前**: `git fetch` → 本体の main を `git pull --ff-only` で最新化 → ワークツリーのブランチを `origin/main` にリベース → テストを流し直す → push → PR（base は main）。マージはユーザーが行う。
 4. **マージ後の掃除**: 下の「掃除の確認」を必ず行う。
