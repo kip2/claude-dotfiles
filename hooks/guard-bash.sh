@@ -26,11 +26,39 @@ cwd="$(jq -r '.cwd // ""' <<<"$input")"
 # 判定の前にコマンドを正規化する（すり抜けへの備え。docs/design.md の 6.11）
 #   flat: 引用符・バックスラッシュとコマンドのパスを取り除く  "gh" / g''h / /usr/bin/gh → gh
 #   cmd : さらに git の全体オプションを取り除く  git -C dir / -c x=y / --no-pager push → git push
-flat="$(printf '%s' "$cmd" | tr -d "\"'\\\\" \
-  | sed -E 's#(^|[;&|(`[:space:]])[^[:space:];&|(`]*/(gh|git)([[:space:];&|)`]|$)#\1\2\3#g')"
-cmd="$(printf '%s' "$flat" | sed -E -e ':a' \
-  -e 's/(^|[;&|(`[:space:]])git[[:space:]]+(-[Cc][[:space:]]*[^[:space:];&|]+|--(git-dir|work-tree|namespace|config-env)([[:space:]]+|=)[^[:space:];&|]+|--[a-z-]+(=[^[:space:];&|]*)?|-[pP])([[:space:]]|$)/\1git\6/' \
-  -e 'ta')"
+#   cmd2: 引用符の中・バックスラッシュの後の空白と ; & | を _ にしてから、cmd と同じ正規化をしたもの。
+#         git -C "/a b" push -f や git -c "x=a b" push -f は、cmd だと「git b push -f」になり
+#         push の判定をすり抜けるため、cmd2 でも判定する（has は cmd と cmd2 のどちらかに当たれば当たる）。
+#         cmd は残すので、引用符の中に書いた危険な操作（bash -c "sudo …" など）はこれまでどおり止まる
+strip_git_globals() {
+  sed -E -e ':a' \
+    -e 's/(^|[;&|(`[:space:]])git[[:space:]]+(-[Cc][[:space:]]*[^[:space:];&|]+|--(git-dir|work-tree|namespace|config-env)([[:space:]]+|=)[^[:space:];&|]+|--[a-z-]+(=[^[:space:];&|]*)?|-[pP])([[:space:]]|$)/\1git\6/' \
+    -e 'ta'
+}
+strip_cmd_paths() { sed -E 's#(^|[;&|(`[:space:]])[^[:space:];&|(`]*/(gh|git)([[:space:];&|)`]|$)#\1\2\3#g'; }
+glue_quoted() { # 引用符の中とバックスラッシュの後の空白・区切りを _ にして、引用符とバックスラッシュを取り除く
+  local s="$1" n=${#1} i=0 c q="" out=""
+  while [ "$i" -lt "$n" ]; do
+    c="${s:i:1}"
+    if [ -n "$q" ]; then
+      if [ "$c" = "$q" ]; then q=""
+      elif [ "$q" = '"' ] && [ "$c" = '\' ]; then i=$((i + 1)); c="${s:i:1}"; case "$c" in [[:space:]] | ';' | '&' | '|') out+="_" ;; *) out+="$c" ;; esac
+      else case "$c" in [[:space:]] | ';' | '&' | '|') out+="_" ;; *) out+="$c" ;; esac
+      fi
+    else
+      case "$c" in
+        "'" | '"') q="$c" ;;
+        '\') i=$((i + 1)); c="${s:i:1}"; case "$c" in [[:space:]] | ';' | '&' | '|') out+="_" ;; *) out+="$c" ;; esac ;;
+        *) out+="$c" ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+flat="$(printf '%s' "$cmd" | tr -d "\"'\\\\" | strip_cmd_paths)"
+cmd2="$(glue_quoted "$cmd" | strip_cmd_paths | strip_git_globals)"
+cmd="$(printf '%s' "$flat" | strip_git_globals)"
 
 FOLDER_MSG='フォルダや複数ファイルの削除はユーザーが行う。消す候補ごとに、ファイル数・サイズ・git で管理しているか・コミットしていない変更があるかを示し、削除コマンドをユーザーに渡すこと'
 
@@ -57,7 +85,7 @@ ask() {
   exit 0
 }
 
-has() { printf '%s' "$cmd" | grep -Eq -- "$1"; }
+has() { printf '%s' "$cmd" | grep -Eq -- "$1" || printf '%s' "$cmd2" | grep -Eq -- "$1"; }
 check() { if has "$1"; then deny "$2"; fi; }
 check_del() { if has "$1"; then deny "$2。$FOLDER_MSG"; fi; }
 
@@ -467,7 +495,7 @@ fi
 if has 'git[[:space:]]+push([[:space:]]|$)'; then
   # git push [オプション] [リモート] … の、最初のオプションでない語をリモートとみなす
   push_target=""
-  read -ra words <<<"$(printf '%s' "$cmd" | grep -Eo 'git[[:space:]]+push([[:space:]][^;&|]*)?' | head -1)"
+  read -ra words <<<"$(printf '%s\n%s' "$cmd" "$cmd2" | grep -Eo 'git[[:space:]]+push([[:space:]][^;&|]*)?' | head -1)"
   for w in "${words[@]:2}"; do
     case "$w" in -*) ;; *) push_target="$w"; break ;; esac
   done
