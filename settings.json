@@ -152,6 +152,7 @@
     "disableBypassPermissionsMode": "disable"
   },
   "model": "opus",
+  "outputStyle": "noja",
   "enableAllProjectMcpServers": false,
   "hooks": {
     "PreToolUse": [

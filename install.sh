@@ -9,7 +9,7 @@ BACKUP="$DEST/backups/dotfiles-$(date +%Y%m%d-%H%M%S)"
 
 TARGETS=(
   CLAUDE.md
-  SOUL.md
+  output-styles
   orca.md
   settings.json
   keybindings.json
