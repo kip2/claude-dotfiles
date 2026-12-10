@@ -110,7 +110,7 @@ AskUserQuestion などで、まとめて聞く。
    - 全履歴の秘密情報の検査（gitleaks）と、上げる内容の確認
    - リポジトリの作成と origin の追加（管理用のトークンで）
    - main / develop の最初の push（Claude 用のトークンで）
-   - ブランチ保護（ruleset）、シークレットスキャンの push 保護、Actions の権限、既定のブランチ（develop）、自動マージのオフ。Private（無料プラン）では、ruleset と push 保護は飛ばして続ける
+   - ブランチ保護（ruleset）、シークレットスキャンの push 保護、Actions の権限、既定のブランチ（develop）、自動マージのオフ、マージしたら元のブランチを自動で消す設定。Private（無料プラン）では、ruleset と push 保護は飛ばして続ける
    - 最後に、Claude の push 前の確認と同じものを実行して結果を表示する
    - 管理用のトークンがキーリングにないときは、作り方と保存のコマンドを表示して止まる。README の「管理用のトークン」の手順で 1 回だけ作ってもらい、もう一度実行してもらう。
    - push で止まったときは、Claude 用のトークンの Repository access が「All repositories」になっているかを確かめてもらう（README の「Claude 用のトークン」）。
