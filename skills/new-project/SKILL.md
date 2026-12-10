@@ -1,11 +1,11 @@
 ---
 name: new-project
-description: 新しいプロジェクトを、ドキュメント一式（要件定義・設計書・使い方・Q&A ログ・変更履歴・安全ルール）、Claude Code の安全設定（サンドボックス・権限ルール）、git のブランチ運用（main / develop の保護、作業ブランチから PR）付きで始める。「新しいプロジェクトを始めたい」「プロジェクトの雛形を作って」と頼まれたとき、または /new-project で起動された時に使う。
+description: 新しいプロジェクトを、ドキュメント一式（使う人向けの README・要件定義・設計書・使い方・開発の手引き・Q&A ログ・変更履歴・安全ルール）、Claude Code の安全設定（サンドボックス・権限ルール）、git のブランチ運用（main / develop の保護、作業ブランチから PR）、ライセンスの選択（既定は MIT）付きで始める。「新しいプロジェクトを始めたい」「プロジェクトの雛形を作って」と頼まれたとき、または /new-project で起動された時に使う。
 ---
 
 # 新しいプロジェクトを始める
 
-雛形は `~/.claude/skills/new-project/template/`（プロジェクトのファイル一式）と `~/.claude/skills/new-project/template-claude/`（`.claude/` に入れる安全設定）にある。
+雛形は `~/.claude/skills/new-project/template/`（プロジェクトのファイル一式）、`~/.claude/skills/new-project/template-claude/`（`.claude/` に入れる安全設定）、`~/.claude/skills/new-project/template-licenses/`（LICENSE の型：`MIT`・`Apache-2.0`・`GPL-3.0-only`）にある。
 
 ## 0. 前提の確認
 
@@ -27,6 +27,12 @@ AskUserQuestion などで、まとめて聞く。
 - GitHub に上げるか。上げるなら Public か Private か
   - Public：GitHub のブランチ保護も使える。ただし、コード・ドキュメント・Q&A ログがすべて公開される
   - Private：無料プランでは GitHub のブランチ保護とシークレットスキャンの push 保護が使えない。守りはローカルだけになり、Claude の push と PR 作成のたびに確認が出る
+- ライセンス。選択肢は次のとおりで、**既定は MIT**
+  - MIT（既定）：短く、ほぼ何にでも使ってよい。著作権の表示だけ残してもらう
+  - Apache-2.0：MIT に近いが、特許の扱いを明記している
+  - MIT OR Apache-2.0：使う人がどちらかを選べる（Rust でよく使う）
+  - GPL-3.0-only：改変して配るときは、同じ GPL-3.0 でソースを公開してもらう（「以降の版」は含めない）
+  - 付けない：あとで決める（決まるまで、ほかの人は使ってよいか判断できない）
 
 ## 2. ファイルを作る
 
@@ -37,15 +43,42 @@ AskUserQuestion などで、まとめて聞く。
    chmod +x scripts/claude-safe.sh
    ```
 
-2. 雛形の中の目印を置き換える。対象は `{{PROJECT_NAME}}`（プロジェクト名）、`{{SUMMARY}}`（一言説明。未定なら「（未定）」）、`{{DATE}}`（今日の日付 `YYYY-MM-DD`）。
+2. ライセンスのファイルを作る（1 章で選んだもの）。**どれも `template-licenses/` の型からコピーする。** Claude が本文を書いたり、ネットから取ってきたりはしない。
+
+   | 選んだもの | 作るファイル |
+   |---|---|
+   | MIT | `cp ~/.claude/skills/new-project/template-licenses/MIT LICENSE` |
+   | Apache-2.0 | `cp ~/.claude/skills/new-project/template-licenses/Apache-2.0 LICENSE` |
+   | GPL-3.0-only | `cp ~/.claude/skills/new-project/template-licenses/GPL-3.0-only LICENSE` |
+   | MIT OR Apache-2.0 | `cp ~/.claude/skills/new-project/template-licenses/MIT LICENSE-MIT` と `cp ~/.claude/skills/new-project/template-licenses/Apache-2.0 LICENSE-APACHE` |
+   | 付けない | 作らない |
+
+   - **MIT OR Apache-2.0**：README の「ライセンス」の節の本文を、Edit ツールで「MIT OR Apache-2.0 のデュアルライセンスで公開している。本文は [LICENSE-MIT](LICENSE-MIT) と [LICENSE-APACHE](LICENSE-APACHE) を参照。」に直す。
+   - **付けない**：README の「ライセンス」の節の本文を、Edit ツールで「ライセンスは未定。」に直す（`{{LICENSE_NAME}}` と LICENSE へのリンクを消す）。`CHANGELOG.md` の「ライセンス（`LICENSE`）」の行も Edit ツールで消す。
+   - Rust・Node のプロジェクトなら、あとで `Cargo.toml` の `license` / `package.json` の `"license"` を作るときに、選んだもの（SPDX の書き方：`MIT`、`Apache-2.0`、`MIT OR Apache-2.0`、`GPL-3.0-only`）に合わせる。
+
+3. 雛形の中の目印を置き換える。対象は次のとおり。
+
+   | 目印 | 置き換える値 | 置き換え方 |
+   |---|---|---|
+   | `{{PROJECT_NAME}}` | プロジェクト名 | sed |
+   | `{{SUMMARY}}` | 一言説明。未定なら「（未定）」 | sed |
+   | `{{DATE}}` | 今日の日付 `YYYY-MM-DD` | sed |
+   | `{{YEAR}}` | 今年（`date +%Y`） | sed |
+   | `{{LICENSE_NAME}}` | 選んだライセンスの SPDX の表記（`MIT`・`Apache-2.0`・`MIT OR Apache-2.0`・`GPL-3.0-only`）。README では「`MIT` ライセンスで公開している。」のように続く | sed |
+   | `{{AUTHOR}}` | `git config user.name` の値。**メールアドレスは使わない** | **Edit ツール**（下を参照） |
 
    ```bash
-   grep -rl '{{' --exclude-dir=.git . | xargs sed -i -e "s/{{PROJECT_NAME}}/<名前>/g" -e "s/{{SUMMARY}}/<説明>/g" -e "s/{{DATE}}/$(date +%F)/g"
+   grep -rl '{{' --exclude-dir=.git . | xargs sed -i -e "s/{{PROJECT_NAME}}/<名前>/g" -e "s/{{SUMMARY}}/<説明>/g" -e "s/{{DATE}}/$(date +%F)/g" -e "s/{{YEAR}}/$(date +%Y)/g" -e "s/{{LICENSE_NAME}}/<ライセンスの SPDX の表記>/g"
    ```
 
-   - 説明に `/` や `&` が入るときは、`sed` で使えるようにエスケープするか、Edit ツールで直す。
+   - 名前や説明に `/`・`&`・`\`・`"`・`$`・`` ` `` が入るときは、sed に入れず Edit ツールで直す。
+   - `{{AUTHOR}}` は MIT の型（`LICENSE` または `LICENSE-MIT`）にだけある。名前は自由な文字列で記号が入りうるので、sed に入れず、Edit ツールで `{{AUTHOR}}` を `git config user.name` の値に直す。
+   - 置き換えたあと、`grep -rn '{{' --exclude-dir=.git .` で目印が残っていないことを確かめる。残っていたら Edit ツールで直す。
+   - 「（実装したら書く）」の節（`README.md`・`docs/03_usage.md`・`docs/development.md`）は、そのまま残す。実装が進んだら、雛形の CLAUDE.md の「1. 進め方」の 4・6 に従って埋める。
+   - `README.md`（要点）と `docs/03_usage.md`（詳しい使い方）は使う人向け、`docs/development.md` は開発に参加する人向け（開発に必要なツール・ビルド・テスト・ドキュメント一覧・ブランチ運用・起動方法）。
 
-3. 安全設定をコピーする。
+4. 安全設定をコピーする。
 
    ```bash
    cp -r ~/.claude/skills/new-project/template-claude .claude
@@ -53,9 +86,9 @@ AskUserQuestion などで、まとめて聞く。
 
    - **これ以降はサンドボックスが有効になる**。`.claude/settings.json` と `.claude/strict-settings.json` はサンドボックスの中から書き換えられないので、以後の編集は Edit ツールで行う（確認が出る）。
 
-4. 追加のドメインがあれば、Edit ツールで `.claude/settings.json` と `.claude/strict-settings.json` の **両方** の `sandbox.network.allowedDomains` に足す。
+5. 追加のドメインがあれば、Edit ツールで `.claude/settings.json` と `.claude/strict-settings.json` の **両方** の `sandbox.network.allowedDomains` に足す。
 
-5. `docs/05_safety.md` のルール一覧を作る。
+6. `docs/05_safety.md` のルール一覧を作る。
 
    ```bash
    bash ~/.claude/skills/safety-rules/scripts/sync-safety-doc.sh
@@ -119,7 +152,7 @@ AskUserQuestion などで、まとめて聞く。
 
 ## 5. 仕上げ
 
-1. `docs/04_qa_log.md` の Q-001 に、質問の答え（プロジェクト名、説明、ドメイン、公開範囲）を書き足す。
+1. `docs/04_qa_log.md` の Q-001 に、質問の答え（プロジェクト名、説明、ドメイン、公開範囲、ライセンス）を書き足す。
 2. `CHANGELOG.md` は雛形の記述のままでよい。ドメインを足した場合は「セキュリティ」に追記する。
 3. 作業ブランチでコミットする。
 4. ユーザーに報告する。

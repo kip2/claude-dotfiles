@@ -8,7 +8,6 @@
       "Bash(systemctl *)"
     ],
     "ask": [
-      "Bash(git commit *)",
       "Bash(curl *)",
       "Bash(wget *)",
       "Bash(npm install *)",
