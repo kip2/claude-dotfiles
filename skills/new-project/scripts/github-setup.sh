@@ -171,6 +171,8 @@ try_setting "既定のブランチを develop に" no \
   api -X PATCH "repos/$repo" -f default_branch=develop
 try_setting "自動マージをオフに" no \
   api -X PATCH "repos/$repo" -F allow_auto_merge=false
+try_setting "マージしたら元のブランチを自動で消す" no \
+  api -X PATCH "repos/$repo" -F delete_branch_on_merge=true
 
 # ============================================================
 step "7. 確認（Claude の push 前の確認と同じもの。Claude 用のトークンで行う）"
