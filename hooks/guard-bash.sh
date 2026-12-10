@@ -125,9 +125,10 @@ check 'git[[:space:]]+config[[:space:]][^;&|]*(credential|[Ii]nstead[Oo]f|remote
 if printf '%s' "$flat" | grep -Eqi -- 'git[[:space:]]+([^;&|]*[[:space:]])?(-c|--config-env)([[:space:]]+|=)?[^[:space:];&|]*(credential|insteadof|\.(push)?url=)'; then
   deny 'git -c での認証情報・push 先の URL の指定は禁止'
 fi
+check '(^|[;&|(`[:space:]])([^[:space:];&|(`]*/)?secret-tool[[:space:]]+(lookup|search|store|clear|lock|unlock)([^[:alnum:]_-]|$)' 'キーリングの秘密の読み書き（secret-tool）はユーザーが行う'
 check '(^|[;&|(`[:space:]])(GH_CONFIG_DIR|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN)=' 'gh を別のログインやトークンで動かす指定は禁止'
-check '(^|[;&|(`[:space:]])((ba|z|da)?sh|source|exec|\.)[[:space:]]+([^;&|]*[[:space:]])?[^[:space:];&|]*github-setup\.sh' 'GitHub のセットアップスクリプトはユーザーが自分のターミナルで実行する'
-check '(^|[;&|(`])[[:space:]]*[^[:space:];&|]*github-setup\.sh' 'GitHub のセットアップスクリプトはユーザーが自分のターミナルで実行する'
+check '(^|[;&|(`[:space:]])((ba|z|da)?sh|source|exec|\.)[[:space:]]+([^;&|]*[[:space:]])?[^[:space:];&|]*(github-setup|protect-existing-repos)\.sh' 'GitHub のセットアップスクリプトはユーザーが自分のターミナルで実行する'
+check '(^|[;&|(`])[[:space:]]*[^[:space:];&|]*(github-setup|protect-existing-repos)\.sh' 'GitHub のセットアップスクリプトはユーザーが自分のターミナルで実行する'
 
 # gh api の書き込み（GET / HEAD 以外）。-f / -F / --input で値を渡すと、gh は自動で POST にする
 api_seg="$(printf '%s' "$cmd" | grep -Eo '(^|[;&|(`[:space:]])gh[[:space:]]+api([[:space:]][^;&|]*)?' || true)"

@@ -5,8 +5,9 @@
 # 使い方: bash ~/.claude/skills/new-project/scripts/github-setup.sh [--private] [リポジトリ名]
 #   リポジトリ名を省くと、フォルダ名を使う。既定は Public。
 #
-# 管理用のログイン（リポジトリの作成・設定の変更ができる）は、このスクリプトの間だけ一時フォルダに作り、
-# 終わったら（途中で止まっても）ログアウトして消す。
+# 管理用の操作（リポジトリの作成・設定の変更）は、キーリングに保存した管理用トークンで行う。
+# トークンはこのスクリプトの関数の中で gh に渡すだけで、環境変数として外には出さない。
+# 作り方と保存のしかたは claude-project-template の README の「管理用のトークン」。
 # 設計は claude-project-template の docs/design.md の 6.10。
 
 set -uo pipefail
@@ -44,28 +45,37 @@ done
 [ -n "$name" ] || name="$(basename "$PWD")"
 
 problems=()
-TOKEN_URL="https://github.com/settings/personal-access-tokens"
 ruleset_file=".github/rulesets/protect-main-develop.json"
 [ -f "$ruleset_file" ] || ruleset_file="$HOME/.claude/skills/new-project/template/.github/rulesets/protect-main-develop.json"
 checker="$HOME/.claude/hooks/check-remote-protection.sh"
 
-# ---- 管理用ログイン（一時フォルダ）と後始末 ----
-admin_dir=""
-admin() { GH_CONFIG_DIR="$admin_dir" gh "$@"; }
-cleanup() {
-  if [ -n "$admin_dir" ] && [ -d "$admin_dir" ]; then
-    GH_CONFIG_DIR="$admin_dir" gh auth logout --hostname github.com </dev/null >/dev/null 2>&1 || true
-    rm -r -f -- "$admin_dir"
-    echo
-    echo "  （管理用のログインを消しました）"
-  fi
-}
-trap cleanup EXIT
+# ---- 管理用トークン（キーリング）----
+# admin_token は export しない。gh を呼ぶときだけ、その 1 回の呼び出しに渡す
+admin_token=""
+admin() { GH_TOKEN="$admin_token" gh "$@"; }
 trap 'exit 130' INT TERM
+
+admin_token_help() {
+  cat <<'EOF'
+  管理用トークンがキーリングにありません（初回だけの作業です）。
+
+    1. GitHub の Settings → Developer settings → Personal access tokens → Fine-grained tokens
+       → Generate new token
+         - Token name       : github-setup（管理用）
+         - Expiration       : 好きな長さ（切れたら同じ手順で作り直す）
+         - Repository access: All repositories
+         - Repository permissions: Administration（Read and write）。Metadata（Read-only）は自動で付く
+    2. 自分のターミナルで、キーリングに保存する（トークンを貼り付けて Enter）
+         secret-tool store --label="GitHub admin token (github-setup)" service github-setup account admin
+    3. もう一度、このスクリプトを実行する
+
+  詳しくは claude-project-template の README の「管理用のトークン」。
+EOF
+}
 
 # ============================================================
 step "1. 前提の確認"
-for c in git gh jq gitleaks; do
+for c in git gh jq gitleaks secret-tool; do
   command -v "$c" >/dev/null 2>&1 || die "$c が見つかりません（sudo pacman -S で入れてください）"
 done
 git rev-parse --git-dir >/dev/null 2>&1 || die "ここは git リポジトリではありません。プロジェクトのフォルダで実行してください"
@@ -76,6 +86,14 @@ git remote get-url origin >/dev/null 2>&1 && die "origin がすでにありま�
 [ -f "$ruleset_file" ] || die "ブランチ保護の設定（protect-main-develop.json）が見つかりません"
 [ -f "$checker" ] || die "$checker がありません（claude-project-template の README のとおりに ~/.claude に入れてください）"
 gh auth status >/dev/null 2>&1 || die "gh に Claude 用のトークンでログインしていません（claude-project-template の README の「Claude 用のトークン」）"
+admin_token="$(secret-tool lookup service github-setup account admin 2>/dev/null)" || admin_token=""
+if [ -z "$admin_token" ]; then
+  admin_token_help
+  die "管理用トークンが見つからないため中止しました"
+fi
+owner="$(admin api user --jq .login 2>/dev/null)" || owner=""
+[ -n "$owner" ] || die "管理用トークンで GitHub に入れません（期限切れ・取り消し・オフラインなど）。README の「管理用のトークン」の手順で作り直して、保存し直してください"
+repo="$owner/$name"
 [ -z "$(git status --porcelain)" ] || note "コミットしていない変更があります。上がるのはコミット済みのものだけです"
 ok "前提は満たしています"
 
@@ -89,7 +107,7 @@ ok "秘密情報は見つかりませんでした"
 
 # ============================================================
 step "3. 上げる内容の確認"
-echo "  リポジトリ名: $name"
+echo "  リポジトリ  : $repo"
 echo "  公開範囲    : $visibility"
 if [ "$visibility" = private ]; then
   note "Private（無料プラン）では、GitHub 側のブランチ保護とシークレットスキャンの push 保護が使えません。"
@@ -102,57 +120,29 @@ git ls-tree -r --name-only develop | sed 's/^/    /'
 pause "この内容で GitHub に上げてよければ"
 
 # ============================================================
-step "4. 管理用ログイン（ブラウザで承認）"
-admin_dir="$(mktemp -d)"
-chmod 700 "$admin_dir"
-echo "  リポジトリの作成と設定のために、一時的に管理用のログインをします。"
-echo "  画面に出るコード（XXXX-XXXX）をブラウザに入れて、Authorize を押してください。"
-echo "  「Authenticate Git with your GitHub credentials?」と聞かれたら n で構いません。"
-# keyring に入れると、同じアカウントの Claude 用のトークンを上書きするため、一時フォルダのファイルに保存する
-admin auth login --hostname github.com --git-protocol https --web --insecure-storage || die "管理用ログインに失敗しました"
-owner="$(admin api user --jq .login)" || die "管理用ログインのアカウントが読めません"
-repo="$owner/$name"
-ok "$owner でログインしました"
-
-# ============================================================
-step "5. リポジトリの作成"
+step "4. リポジトリの作成"
 if out="$(admin repo create "$repo" "--$visibility" 2>&1)"; then
   ok "作成しました: https://github.com/$repo"
 else
-  die "作成できませんでした: $out"
+  die "作成できませんでした: $out
+      403 なら、管理用トークンの権限を確かめてください（Administration: Read and write。
+      それでも断られるときは、トークンの画面に「Repository creation」があれば Read and write にする）"
 fi
 git remote add origin "https://github.com/$repo.git" || die "origin を足せませんでした"
 ok "origin を足しました"
 
 # ============================================================
-step "6. Claude 用のトークンに追加して、最初の push"
-cat <<EOF
-  Claude 用のトークンの対象に、このリポジトリを足します（API ではできないため、ブラウザで行います）。
-
-    1. 開いたページで、Claude 用のトークン（例: claude-code）の名前をクリック
-    2. 右上の「Edit」を押す
-    3. Repository access の「Only select repositories」の選択欄で、$repo を選ぶ
-    4. 一番下の「Update」を押す
-
-  ブラウザが開かなければ、次の URL を開いてください: $TOKEN_URL
-EOF
-xdg-open "$TOKEN_URL" >/dev/null 2>&1 || true
-pause "追加できたら"
-
-# 足したかどうかは、Claude 用のトークンで実際に push できるかで確かめる（読み取りは対象外でもできるため）
-while :; do
-  # main / develop の最初の push は git のフックが止めるので飛ばす（秘密情報は 2. で検査済み）
-  if git push --no-verify -u origin main develop; then
-    ok "main と develop を push しました"
-    break
-  fi
-  note "push できませんでした。Claude 用のトークンの対象に $repo が入っていない可能性があります。"
-  note "上の 1〜4 を確認してください（Update を押し忘れていないか）。"
-  pause "確認できたら（もう一度 push します）"
+step "5. 最初の push（Claude 用のトークンで）"
+# main / develop の最初の push は git のフックが止めるので飛ばす（秘密情報は 2. で検査済み）
+while ! git push --no-verify -u origin main develop; do
+  note "push できませんでした。Claude 用のトークンの Repository access が「All repositories」になっているか確かめてください。"
+  note "（GitHub の Settings → Developer settings → Fine-grained tokens → Claude 用のトークン → Edit）"
+  pause "確かめたら（もう一度 push します）"
 done
+ok "main と develop を push しました"
 
 # ============================================================
-step "7. GitHub の設定"
+step "6. GitHub の設定"
 
 # 試して、Private（無料プラン）で断られたら飛ばす
 try_setting() { # try_setting <説明> <Private で断られうるか: yes|no> <gh の引数...>
@@ -183,7 +173,7 @@ try_setting "自動マージをオフに" no \
   api -X PATCH "repos/$repo" -F allow_auto_merge=false
 
 # ============================================================
-step "8. 確認（Claude の push 前の確認と同じもの。Claude 用のトークンで行う）"
+step "7. 確認（Claude の push 前の確認と同じもの。Claude 用のトークンで行う）"
 rc=0
 out="$(bash "$checker" . push)" || rc=$?
 case $rc in
