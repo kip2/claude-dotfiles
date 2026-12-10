@@ -10,9 +10,12 @@ Claude Code はこのファイルを毎セッション読み込む。以下は *
    - どう作るか（全体） → [docs/02_design/basic_design.md](docs/02_design/basic_design.md)
    - どう作るか（詳細） → [docs/02_design/detailed_design.md](docs/02_design/detailed_design.md)
 3. 実装する。
-4. 使い方が変わったら [docs/03_usage.md](docs/03_usage.md) を更新する。
+4. 使い方・機能が変わったら [README.md](README.md) と [docs/03_usage.md](docs/03_usage.md) を、開発の手順（開発に必要なツール・セットアップ・ビルド・テスト・CI）が変わったら [docs/development.md](docs/development.md) を更新する。
+   - README（要点）と docs/03_usage.md（詳しい使い方）は使う人向け、docs/development.md は開発に参加する人向け。開発の手順を README や 03_usage.md に書かない。
 5. 作業の最後に [CHANGELOG.md](CHANGELOG.md) の `[Unreleased]` に変更内容を追記する。
 6. ドキュメントとコードが食い違ったまま作業を終えない。
+   - 作業の終わりに、`grep -n '（実装したら書く）' README.md docs/03_usage.md docs/development.md` で、埋めていない節が残っていないかを見る。実装したのに残っていたら書く。要らない節（「あれば」の節など）は消す。
+   - 埋めた節も、今の実装と合っているかを見る。
 
 - 要件が曖昧なときは推測で進めず、質問する。質問と回答は Q&A ログに残す。
 - ドキュメントは日本語で書く。日付は `YYYY-MM-DD` 形式。
@@ -38,6 +41,6 @@ Claude Code はこのファイルを毎セッション読み込む。以下は *
   - **フォルダは Claude が消さない。** 消す候補ごとに、ファイル数・サイズ・git で管理しているか・コミットしていない変更があるかを示し、削除のコマンドをユーザーに渡す。
   - ゴミ箱に入れるコマンド（`gio trash` など）も使わない。
 - **秘密情報**: `.env` や鍵ファイルは読まない・表示しない・コミットしない。設定例は `env.example` に書く。
-- **事前確認が必要**: ファイル削除、依存パッケージの追加、外部サービスへの送信やデプロイ、git の commit・push。
+- **事前確認が必要**: ファイル削除、依存パッケージの追加、外部サービスへの送信やデプロイ、git の push。
 - 安全設定（`.claude/`、`.githooks/`、`~/.claude/`）を緩める変更は、ユーザーの明示的な指示がある場合のみ行う（safety-rules スキルの手順に従う）。
 - サンドボックスを無効化してコマンドを実行しない。

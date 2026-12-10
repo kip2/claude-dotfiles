@@ -8,7 +8,8 @@
 ### 追加
 
 - {{DATE}}: プロジェクトの雛形を作成（claude-project-template の new-project スキル）。
-  - ドキュメント: 要件定義・基本設計・詳細設計・使い方・Q&A ログ・安全ルール・変更履歴
+  - ドキュメント: README（使う人向け）・要件定義・基本設計・詳細設計・使い方・開発の手引き（`docs/development.md`）・Q&A ログ・安全ルール・変更履歴
+  - ライセンス（`LICENSE`）: {{LICENSE_NAME}}
   - Claude Code の作業ルール（`CLAUDE.md`）
   - git のブランチ運用（main / develop の保護、`.githooks/`）
 

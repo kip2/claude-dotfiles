@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 自分の既存の Public リポジトリに、新しいプロジェクトと同じ設定を入れる。一回きりの作業用。
+# 自分の既存の Public リポジトリに、新しいプロジェクトと同じ設定を入れる。入れ済みのものは飛ばすので、何度実行してもよい。
 #   - main / develop の保護（ruleset）がないものに、同じ ruleset（protect-main-develop）をかける
 #   - 「マージしたら元のブランチを自動で消す」（delete_branch_on_merge）がオフのものを、オンにする
 # ユーザーが自分のターミナルで実行する（Claude には実行させない）。
@@ -8,8 +8,7 @@
 #   --include-forks: fork したリポジトリも対象にする（既定は対象外）
 #
 # Claude 用のトークンを「All repositories」にすると、保護のない古いリポジトリにも push できるようになる。
-# その前に（または直後に）これを 1 回実行して、古いリポジトリにも GitHub 側の保護をかけておく。
-# 何度実行してもよい（入れ済みのものは飛ばす）。
+# その前に（または直後に）これを実行して、古いリポジトリにも GitHub 側の保護をかけておく。
 # 管理用トークンは github-setup.sh と同じもの（キーリング）を使う。
 # 設計は claude-project-template の docs/design.md の 6.10。
 
