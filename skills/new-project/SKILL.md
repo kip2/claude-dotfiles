@@ -54,7 +54,7 @@ AskUserQuestion などで、まとめて聞く。
    | 付けない | 作らない |
 
    - **MIT OR Apache-2.0**：README の「ライセンス」の節の本文を、Edit ツールで「MIT OR Apache-2.0 のデュアルライセンスで公開している。本文は [LICENSE-MIT](LICENSE-MIT) と [LICENSE-APACHE](LICENSE-APACHE) を参照。」に直す。
-   - **付けない**：README の「ライセンス」の節の本文を、Edit ツールで「ライセンスは未定。」に直す（`{{LICENSE_NAME}}` と LICENSE へのリンクを消す）。`CHANGELOG.md` の「ライセンス（`LICENSE`）」の行も Edit ツールで消す。
+   - **付けない**：README の「ライセンス」の節の本文を、Edit ツールで「ライセンスは未定。」に直す（`{{LICENSE_NAME}}` と LICENSE へのリンクを消す）。`changes/project-start.md` の「ライセンス（`LICENSE`）」の行も Edit ツールで消す。
    - Rust・Node のプロジェクトなら、あとで `Cargo.toml` の `license` / `package.json` の `"license"` を作るときに、選んだもの（SPDX の書き方：`MIT`、`Apache-2.0`、`MIT OR Apache-2.0`、`GPL-3.0-only`）に合わせる。
 
 3. 雛形の中の目印を置き換える。対象は次のとおり。
@@ -152,8 +152,9 @@ AskUserQuestion などで、まとめて聞く。
 
 ## 5. 仕上げ
 
-1. `docs/04_qa_log.md` の Q-001 に、質問の答え（プロジェクト名、説明、ドメイン、公開範囲、ライセンス）を書き足す。
-2. `CHANGELOG.md` は雛形の記述のままでよい。ドメインを足した場合は「セキュリティ」に追記する。
+1. `docs/qa/Q-001.md` に、質問の答え（プロジェクト名、説明、ドメイン、公開範囲、ライセンス）を書き足す。件名（1 行目）を変えたときは `bash scripts/gen-qa-index.sh` で一覧（`docs/04_qa_log.md`）を作り直す。
+2. 変更履歴は `changes/project-start.md` の記述のままでよい（`CHANGELOG.md` は直接編集しない。リリースのときに `scripts/collect-changes.sh` でまとめる）。ドメインを足した場合は、`changes/project-start.md` の「セキュリティ」に追記する。
+   - `bash scripts/gen-qa-index.sh --check` で、一覧が最新かを確かめる（CI と同じ点検）。
 3. 作業ブランチでコミットする。
 4. ユーザーに報告する。
    - 作ったもの

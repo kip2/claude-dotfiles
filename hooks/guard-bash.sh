@@ -8,6 +8,8 @@
 #   - 自動化の対象のリポジトリ（automation-repos.txt）では、作業ブランチの push と PR 作成を確認なしで通し、
 #     条件を満たす develop 向けの PR だけ、Claude のマージを許す
 #   - それ以外のリポジトリでは、push と PR 作成は確認を出し、マージは止める
+#   - どのリポジトリでも、向き先が batch/（まとめ用ブランチ）で条件を満たす PR だけ、Claude のマージを許す
+#     （batch_merge_gate。向き先が batch/ の PR は merge_gate より先にこちらで判断する）
 #
 # 入力: stdin に {"tool_input":{"command":"..."},"cwd":"..."} 形式の JSON
 # 出力: 止めるときは permissionDecision=deny の JSON を出力する
@@ -135,7 +137,7 @@ if printf '%s' "$flat" | grep -Eqi -- 'core\.hookspath'; then
 fi
 
 # ---- GitHub ----
-# gh pr merge は、下の「自動化の対象リポジトリ」の merge_gate で判断する（対象外のリポジトリでは禁止）
+# gh pr merge は、下の batch_merge_gate（向き先が batch/ の PR）か merge_gate（自動化の対象のリポジトリの develop 向け）で判断する。どちらにも当たらなければ止める
 check '(^|[;&|(`[:space:]])gh[[:space:]]+repo[[:space:]]+(delete|edit)' 'リポジトリの削除・設定変更（公開範囲など）は禁止'
 check '(^|[;&|(`[:space:]])gh[[:space:]]+api[[:space:]][^;&|]*(rulesets|protection)' 'ブランチ保護の設定変更はユーザーが行う'
 check '(^|[;&|(`[:space:]])gh[[:space:]]+ruleset([[:space:]]|$)' 'ブランチ保護（ruleset）の操作はユーザーが行う'
@@ -148,6 +150,8 @@ check '(^|[;&|(`[:space:]])gh[[:space:]]+(secret|variable)([^[:alnum:]_-]|$)' 'G
 check '(^|[;&|(`[:space:]])gh[[:space:]]+release[[:space:]]+(create|delete|delete-asset|edit|upload)([^[:alnum:]_-]|$)' 'リリースの作成・変更・削除はユーザーが行う'
 check '(^|[;&|(`[:space:]])gh[[:space:]]+workflow[[:space:]]+(run|enable|disable)([^[:alnum:]_-]|$)' 'ワークフローの実行・有効化・無効化はユーザーが行う'
 check '(^|[;&|(`[:space:]])gh[[:space:]]+repo[[:space:]]+set-default' 'gh の既定のリポジトリの変更は禁止'
+# gh -R owner/repo のような前置きのオプションがあっても止める。本文の中の「delete-last」（-- なし）には当たらない
+check '(^|[;&|(`[:space:]])gh[[:space:]]+([^;&|]*[[:space:]])?(issue|pr)[[:space:]]+comment([[:space:]][^;&|]*)?[[:space:]]--delete-last([^[:alnum:]_-]|$)' 'コメントの削除（gh issue / pr comment --delete-last）は禁止（消したコメントは戻せないため）'
 check 'git[[:space:]]+remote[[:space:]]+(add|set-url|rename)([[:space:]]|$)' 'push 先（リモート）の追加・変更はユーザーが行う'
 check 'git[[:space:]]+config[[:space:]][^;&|]*(credential|[Ii]nstead[Oo]f|remote\.[^[:space:]]+\.(push)?url)' 'git の認証情報・push 先の URL の設定は禁止'
 # git -c / --config-env で渡す設定は、正規化で消える前の flat で調べる
@@ -177,7 +181,7 @@ check '(cat|less|more|head|tail|bat|grep|cp|scp|curl|base64|xxd|tar|zip)[[:space
 check '(~|\$HOME)/\.ssh|/\.ssh/id_' 'SSH 鍵へのアクセスは禁止'
 
 # ---- ブランチ運用: main / develop には直接 push・commit・取り込みをしない ----
-PROTECT_MSG='main / develop には直接変更しない。develop から作業ブランチ（feature/〜, fix/〜, docs/〜）を切り、develop への PR を作ること。マージはユーザーが行う（自動化の対象のリポジトリで、条件を満たす develop 向けの PR を除く）'
+PROTECT_MSG='main / develop には直接変更しない。develop から作業ブランチ（feature/〜, fix/〜, docs/〜）を切り、develop への PR を作ること。マージはユーザーが行う（自動化の対象のリポジトリで条件を満たす develop 向けの PR と、条件を満たす batch/ 向けの PR を除く）'
 
 check 'git[[:space:]]+push[[:space:]]([^;&|]*)([[:space:]:]|refs/heads/)(main|develop)([[:space:]]|$)' "main / develop への push は禁止。$PROTECT_MSG"
 
@@ -366,7 +370,7 @@ protect_check() { # protect_check <push|pr> [リモート名 | URL | owner/repo]
 # Claude が勝手に対象を増やせない。
 AUTOMATION_LIST="$(dirname "${BASH_SOURCE[0]}")/automation-repos.txt"
 WORK_BRANCH_RE='^(feature|fix|docs)/[A-Za-z0-9._/-]+$'
-MERGE_MSG='PR のマージはユーザーが行う。Claude がマージできるのは、自動化の対象のリポジトリで条件を満たす develop 向けの PR だけ'
+MERGE_MSG='PR のマージはユーザーが行う。Claude がマージできるのは、自動化の対象のリポジトリで条件を満たす develop 向けの PR と、条件を満たす batch/ 向けの PR だけ'
 # マージにユーザーの確認が要るファイル：CI・安全設定と、品質チェックの設定（どれも CI を甘くできる）
 REVIEW_PATHS_RE='^(\.github|\.claude|\.githooks)/|^CLAUDE\.md$|(^|/)(eslint\.config\.[^/]+|tsconfig[^/]*\.json|vitest\.config\.[^/]+|playwright\.config\.[^/]+|\.prettierrc[^/]*)$'
 # ここにあるファイルを消す（外へ移す）PR も、ユーザーの確認が要る
@@ -488,8 +492,60 @@ merge_gate() {
   fi
 }
 
+# ---- gh pr merge：まとめ用ブランチ（batch/〜）向けの PR だけ、条件を満たせば Claude がマージしてよい ----
+# 並行する作業の小さな PR を batch/〜 に集め、batch/〜 → develop の PR だけをユーザーがマージする運用のため。
+# 自動化の対象のリポジトリかどうかに関わらず使える。次をすべて満たすときだけ通す（develop・main 向けは merge_gate の条件による）
+#   1. 形が「gh pr merge <番号> (--squash|--merge|--rebase) [--delete-branch] --match-head-commit <40 桁の SHA>」だけ
+#      （正規化する前のコマンドで見る。ほかのコマンドとつながない。--admin・--auto・-R などのオプションは付けない）
+#   2. gh pr view <番号> --json で読んだ向き先（baseRefName）が batch/ で始まる
+#   3. 元は同じリポジトリの作業ブランチ（feature/・fix/・docs/）。開いていて、下書きでない
+#   4. PR の先頭のコミットが指定の SHA と同じ（確かめたあとの push を取り込まない）
+#   5. CI の結果（statusCheckRollup）が 1 つ以上あり、全部が完了・成功（skipped と neutral は可。成功が 1 つ以上）
+# 「レビューで直すべき指摘が 0」は、フックでは確かめられないので CLAUDE.md のルールで守る。
+# 1 の形でない、2 の向き先が batch/ でない、または PR が読めないときは、batch/ 向けとはみなさず merge_gate で判断する
+# （merge_gate は自動化の対象のリポジトリかと、向き先が develop であることを GitHub から読み直して確かめるので、ここで読めなくても緩まない）。
+BATCH_MERGE_MSG='PR のマージはユーザーが行う。Claude がマージできるのは、向き先が batch/ で始まり、CI がすべて成功した作業ブランチの PR だけ（develop・main 向けは、自動化の対象のリポジトリで条件を満たすものを除き、ユーザーがマージする）'
+BATCH_MERGE_RE='^[[:blank:]]*gh[[:blank:]]+pr[[:blank:]]+merge[[:blank:]]+([0-9]+)[[:blank:]]+--(squash|merge|rebase)([[:blank:]]+--delete-branch)?[[:blank:]]+--match-head-commit[[:blank:]]+([0-9a-f]{40})[[:blank:]]*$'
+
+# 向き先が batch/ の PR へのマージか。そうなら 0 を返し、batch_n・batch_sha・batch_pr に PR の番号・SHA・情報を入れる
+is_batch_merge() {
+  [[ "$raw_cmd" =~ $BATCH_MERGE_RE ]] || return 1
+  batch_n="${BASH_REMATCH[1]}"
+  batch_sha="${BASH_REMATCH[4]}"
+  batch_pr="$(cd "$cwd" && timeout 8 gh pr view "$batch_n" --json baseRefName,headRefName,headRefOid,state,isDraft,isCrossRepository,statusCheckRollup 2>/dev/null)" || return 1
+  jq -e '(.baseRefName | type) == "string" and (.baseRefName | startswith("batch/"))' <<<"$batch_pr" >/dev/null 2>&1
+}
+
+batch_merge_gate() {
+  local reason
+  reason="$(jq -r --arg sha "$batch_sha" '
+    def ok_check:
+      if (.__typename // "") == "StatusContext" then (.state // "") == "SUCCESS"
+      else (.status // "") == "COMPLETED" and ((.conclusion // "") | IN("SUCCESS", "SKIPPED", "NEUTRAL")) end;
+    def success_check:
+      if (.__typename // "") == "StatusContext" then (.state // "") == "SUCCESS" else (.conclusion // "") == "SUCCESS" end;
+    (.statusCheckRollup // []) as $c
+    | if ((.baseRefName // "") | type) != "string" or (.baseRefName // "") == "" then "向き先が読めない"
+      elif (.baseRefName | startswith("batch/") | not) then "向き先が batch/ ではない（\(.baseRefName)）"
+      elif .state != "OPEN" then "PR が開いていない"
+      elif .isDraft then "PR が下書き"
+      elif ((.headRefName // "") | test("^(feature|fix|docs)/") | not) then "元のブランチが feature/・fix/・docs/ ではない（\(.headRefName // "")）"
+      elif .isCrossRepository != false then "ほかのリポジトリ（フォーク）からの PR"
+      elif .headRefOid != $sha then "PR の先頭のコミットが指定の SHA と違う（先頭は \(.headRefOid)）"
+      elif ($c | length) == 0 then "CI の結果がない"
+      elif any($c[]; ok_check | not) then "CI がまだ終わっていないか、成功していない"
+      elif any($c[]; success_check) | not then "成功した CI がない"
+      else "" end' <<<"$batch_pr" 2>/dev/null)" || deny "PR #$batch_n の情報が読めないため止めた。$BATCH_MERGE_MSG"
+  [ -z "$reason" ] || deny "PR #$batch_n はマージできない：$reason。$BATCH_MERGE_MSG"
+}
+
+# 向き先が batch/ の PR は batch_merge_gate、それ以外は merge_gate（自動化の対象のリポジトリの develop 向け）で判断する
 if has '(^|[;&|(`[:space:]])gh[[:space:]]+pr[[:space:]]+merge'; then
-  merge_gate
+  if is_batch_merge; then
+    batch_merge_gate
+  else
+    merge_gate
+  fi
 fi
 
 if has 'git[[:space:]]+push([[:space:]]|$)'; then

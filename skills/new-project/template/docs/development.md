@@ -68,10 +68,12 @@ CI: PR を作ると、GitHub Actions で単体テストと E2E テストが流�
 | [02_design/basic_design.md](02_design/basic_design.md) | 基本設計（全体構成・技術選定） |
 | [02_design/detailed_design.md](02_design/detailed_design.md) | 詳細設計（モジュール・データ・処理の流れ） |
 | [03_usage.md](03_usage.md) | 使う人向けの詳しい使い方（起動・操作・設定・トラブル） |
-| [04_qa_log.md](04_qa_log.md) | Q&A ログ（相談内容と決定事項） |
+| [04_qa_log.md](04_qa_log.md) | Q&A ログの一覧（`scripts/gen-qa-index.sh` で作る。手で編集しない） |
+| [qa/](qa/) | Q&A ログの本体（相談内容と決定事項。1 件 1 ファイル） |
 | [05_safety.md](05_safety.md) | 安全ルールとサンドボックス |
 | [development.md](development.md) | 開発に参加する人へ（このファイル） |
-| [../CHANGELOG.md](../CHANGELOG.md) | 変更履歴 |
+| [../CHANGELOG.md](../CHANGELOG.md) | 変更履歴（リリースした版） |
+| [../changes/](../changes/) | 未リリースの変更履歴（PR ごとに 1 ファイル。リリースのときに `scripts/collect-changes.sh` で CHANGELOG へまとめる） |
 | [../CLAUDE.md](../CLAUDE.md) | Claude Code 向けの作業ルール |
 
 ## ブランチ運用
@@ -89,6 +91,24 @@ gh pr create --base develop --fill
 
 - PR のマージは GitHub の画面で人が行う。
 - `main` / `develop` に直接 push・commit しようとすると、git のフック（`.githooks/`）が止める。
+
+並行する作業が 2 つ以上あるときは、まとめ用ブランチ `batch/<名前>` を develop から切り、各作業の PR を batch へ向ける。CI が通り、レビューで直すべき指摘がない PR は Claude が batch へマージしてよい。最後に `batch/<名前>` → `develop` の PR を 1 つ作り、それを人がマージする（詳しくは [../CLAUDE.md](../CLAUDE.md) の「まとめ用ブランチ」）。
+
+```bash
+git switch -c batch/<名前> origin/develop
+git push -u origin batch/<名前>
+git switch -c feature/<内容> batch/<名前>   # 各作業
+gh pr create --base batch/<名前> --fill
+```
+
+## 記録の書き方（Q&A ログ・変更履歴）
+
+並行する PR が同じファイルに書き足してぶつからないように、記録は 1 件 1 ファイルにする。
+
+| 記録 | 書く場所 | まとめ方 |
+|---|---|---|
+| Q&A ログ | `docs/qa/Q-XXX.md`（1 件 1 ファイル） | `bash scripts/gen-qa-index.sh` で一覧 `docs/04_qa_log.md` を作り直してコミットする。CI（`.github/workflows/docs.yml`）が `--check` で一覧が最新かを確かめる |
+| 変更履歴 | `changes/<ブランチ名>.md`（PR ごとに 1 ファイル） | リリースのときに `bash scripts/collect-changes.sh <版>` で `CHANGELOG.md` へまとめる（かけらは消える）。`--preview` で未リリースの変更を見られる |
 
 ## Claude Code の起動方法（安全モード）
 
