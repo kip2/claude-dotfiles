@@ -1,0 +1,21 @@
+# ドキュメントの点検。PR（develop・main・まとめ用ブランチ batch/〜 向け）と、develop・main への push で動く。
+#   - Q&A の一覧（docs/04_qa_log.md）が docs/qa/ の記録と合っているか（scripts/gen-qa-index.sh --check）
+# 落ちたら、表示された直し方のコマンド（bash scripts/gen-qa-index.sh）を流してコミットする。
+name: docs
+
+on:
+  pull_request:
+    branches: [develop, main, "batch/**"]
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  qa-index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Q&A の一覧が最新か
+        run: bash scripts/gen-qa-index.sh --check

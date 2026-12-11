@@ -62,6 +62,7 @@ generate() {
   echo "- core.hooksPath の変更（.githooks 以外）"
   echo "- main / develop にいるときの push・commit・merge・cherry-pick・revert・am・rebase"
   echo "- gh api の書き込み（GET 以外。-f / -F / --input で値を渡すものも含む）"
+  echo "- gh pr merge（通すのは、向き先が batch/ で始まり、CI がすべて成功した作業ブランチの PR を「gh pr merge <番号> --squash [--delete-branch] --match-head-commit <SHA>」の形でマージするときと、自動化の対象のリポジトリ（~/.claude/hooks/automation-repos.txt）で条件を満たす develop 向けの PR だけ。それ以外の develop・main 向けと --admin・--auto は止める）"
   echo "- push / PR 作成の前に GitHub 側の保護を確認し、足りないとき・確認できないときは止める（Private で保護がないときは毎回確認を出す）"
   echo "- 判定の前に、引用符・コマンドのパス・git の全体オプション（-C / -c など）を取り除く（/usr/bin/gh、\"gh\"、git -C . push などのすり抜けを防ぐ）"
   echo "- git -c での認証情報・push 先の URL の指定"

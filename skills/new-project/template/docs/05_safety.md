@@ -52,7 +52,7 @@ Claude が実行する Bash コマンドは 1 つずつ bubblewrap の中で動�
 - `/safety-rules` で、一覧の表示・追加・削除・点検ができる。
 - 自分で編集する場合：許可ドメインは `.claude/settings.json` と `.claude/strict-settings.json` の **両方** に追加する。
 - 自分だけの設定は `.claude/settings.local.json` に書く（git 管理外）。
-- 変更したら [CHANGELOG.md](../CHANGELOG.md) の「セキュリティ」に記録する。
+- 変更したら、変更履歴のかけら（`changes/<ブランチ名>.md`）の「### セキュリティ」に記録する（[changes/README.md](../changes/README.md)）。
 
 ## 6. 限界（これで防げないもの）
 

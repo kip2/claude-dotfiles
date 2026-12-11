@@ -71,9 +71,39 @@ g "$work/gitlab" remote add origin https://gitlab.com/test/repo.git
 #   prfail / runsfail / filesfail（その API に届かない）/ closed / draft / basemain / headwip / fork / newsha
 #   cifail / cirunning / cinone / ciskipped / behind / fgithub / fclaudemd / fvitest / frmtest / frenametest
 #   paged（2 ページ目に .claude/）/ pkgscripts（package.json の scripts を変えた）/ pkgdeps（scripts 以外だけ変えた）
+# gh pr view（gh pr merge の前に、向き先が batch/ かを確かめる）は FAKE_PRVIEW で PR の状態を切り替える：
+#   batch（batch/ 向けで条件を満たす）/ develop・main（向き先が develop・main）/ nobase（向き先が読めない）
+#   cifail（CI が失敗）/ cipending（CI が終わっていない）/ cinone（CI の結果がない）/ draft（下書き）
+#   fork（フォークからの PR）/ headbatch（元が batch/ のブランチ）/ status（古い形の CI の結果だけで成功）/ offline（読めない）
+#   closed（閉じている）/ newsha（先頭のコミットが違う）/ cineutral（成功がなく neutral だけ）
+#   既定は develop（自動化の対象のリポジトリの develop 向けのテストで、merge_gate に回るようにするため）
 mkdir -p "$work/bin"
 cat >"$work/bin/gh" <<'FAKE'
 #!/usr/bin/env bash
+if [ "$1 $2" = "pr view" ]; then
+  sha=1111111111111111111111111111111111111111
+  ok='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SKIPPED"}]'
+  base=batch/x head=feature/a draft=false cross=false checks="$ok" st=OPEN
+  case "${FAKE_PRVIEW:-develop}" in
+    offline) exit 1 ;;
+    develop) base=develop ;;
+    main) base=main ;;
+    nobase) base="" ;;
+    cifail) checks='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"FAILURE"},{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]' ;;
+    cipending) checks='[{"__typename":"CheckRun","status":"IN_PROGRESS","conclusion":""}]' ;;
+    cinone) checks='[]' ;;
+    cineutral) checks='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"NEUTRAL"}]' ;;
+    draft) draft=true ;;
+    fork) cross=true ;;
+    headbatch) head=batch/y ;;
+    status) checks='[{"__typename":"StatusContext","state":"SUCCESS"}]' ;;
+    closed) st=MERGED ;;
+    newsha) sha=2222222222222222222222222222222222222222 ;;
+  esac
+  printf '{"baseRefName":"%s","headRefName":"%s","headRefOid":"%s","state":"%s","isDraft":%s,"isCrossRepository":%s,"statusCheckRollup":%s}\n' \
+    "$base" "$head" "$sha" "$st" "$draft" "$cross" "$checks"
+  exit 0
+fi
 state="${FAKE_GH:-ok}"
 pr="${FAKE_PR:-ok}"
 S=0123456789abcdef0123456789abcdef01234567
@@ -150,6 +180,8 @@ export FAKE_GH=ok
 export FAKE_PR=ok
 remote_state() { export FAKE_GH="$1"; }
 pr_state() { export FAKE_PR="$1"; }
+export FAKE_PRVIEW=develop
+prview_state() { export FAKE_PRVIEW="$1"; }
 
 fail=0
 total=0
@@ -373,6 +405,39 @@ check DENY  gitlab  "git push -u origin feature/x"
 check DENY  feature "git push upstream feature/x"
 check DENY  plain   "git push -u origin feature/x"
 
+echo "--- gh pr merge（batch/ 向けだけ、条件を満たせば通す。自動化の対象でないリポジトリでも） ---"
+SHA=1111111111111111111111111111111111111111
+prview_state batch
+check ALLOW feature "gh pr merge 12 --squash --match-head-commit $SHA"
+check ALLOW feature "gh pr merge 12 --squash --delete-branch --match-head-commit $SHA"
+check ALLOW feature "gh pr merge 12 --merge --match-head-commit $SHA"
+check ALLOW feature "gh pr merge 12 --rebase --delete-branch --match-head-commit $SHA"
+check ALLOW auto    "gh pr merge 12 --squash --delete-branch --match-head-commit $SHA"
+check DENY  feature "gh pr merge 12 --squash --admin --match-head-commit $SHA"
+check DENY  feature "gh pr merge 12 --squash --match-head-commit $SHA --admin"
+check DENY  feature "gh pr merge 12 --squash --auto --match-head-commit $SHA"
+check DENY  feature "gh pr merge 12 --squash -R test/repo --match-head-commit $SHA"
+check DENY  feature "gh pr merge 12 --squash"
+check DENY  feature "gh pr merge 12 --squash --match-head-commit 2222222222222222222222222222222222222222"
+check DENY  feature "gh pr merge --squash --match-head-commit $SHA"
+check DENY  feature "gh pr merge 12 --squash --match-head-commit $SHA && echo done"
+check DENY  feature "gh pr merge 12 --squash --match-head-commit $SHA; gh pr merge 13 --squash"
+check DENY  feature "gh pr merge 12 --squash --match-head-commit $SHA
+gh pr merge 13 --admin"
+check DENY  feature "\"gh\" pr merge 12 --squash --match-head-commit $SHA"
+check DENY  feature "/usr/bin/gh pr merge 12 --squash --match-head-commit $SHA"
+prview_state status
+check ALLOW feature "gh pr merge 12 --squash --match-head-commit $SHA"
+for s in develop main nobase offline cifail cipending cinone cineutral draft fork headbatch closed newsha; do
+  echo "  （PR の状態: $s）"
+  prview_state "$s"
+  check DENY feature "gh pr merge 12 --squash --match-head-commit $SHA"
+done
+# 自動化の対象のリポジトリでも、batch/ 向けの判断は batch_merge_gate が行う（merge_gate の develop の条件には回らない）
+prview_state cifail
+check DENY  auto    "gh pr merge 12 --squash --delete-branch --match-head-commit $SHA"
+prview_state develop
+
 echo "--- すり抜けの書き方（正規化） ---"
 check DENY  feature "/usr/bin/gh pr merge 1"
 check DENY  feature "\"gh\" pr merge 1"
@@ -532,6 +597,19 @@ pr_state ok
 remote_state offline
 check DENY  auto    "$M"
 remote_state ok
+# gh pr view が読めなくても、develop 向けは merge_gate がそのまま判断する（緩みも、止めすぎもしない）
+prview_state offline
+check ALLOW auto    "$M"
+check DENY  feature "$M"
+pr_state cifail
+check DENY  auto    "$M"
+pr_state ok
+# gh pr view が batch/ でない向き先（main）を返しても、merge_gate が develop 向けかを読み直して判断する
+prview_state main
+pr_state basemain
+check DENY  auto    "$M"
+pr_state ok
+prview_state develop
 
 echo "--- 秘密情報 ---"
 check DENY plain "cat .env"

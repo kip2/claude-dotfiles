@@ -12,12 +12,14 @@
 {{PROJECT_NAME}}/
 ├── CLAUDE.md            # Claude Code 向け作業ルール
 ├── README.md
-├── CHANGELOG.md
+├── CHANGELOG.md         # 変更履歴（リリースした版。scripts/collect-changes.sh でまとめる）
+├── changes/             # 未リリースの変更履歴（PR ごとに 1 ファイル）
 ├── env.example          # 環境変数の例（実値は .env、コミットしない）
 ├── .claude/             # Claude Code の安全設定（サンドボックス・権限ルール）
 ├── .githooks/           # git のフック（main / develop の保護）
 ├── .github/rulesets/    # GitHub のブランチ保護の設定
-├── docs/                # ドキュメント
+├── .github/workflows/   # CI（ドキュメントの点検など）
+├── docs/                # ドキュメント（Q&A ログは docs/qa/ に 1 件 1 ファイル）
 ├── scripts/             # 補助スクリプト
 └── （ソースコードは未定）
 ```
