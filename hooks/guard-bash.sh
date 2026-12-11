@@ -148,6 +148,8 @@ check '(^|[;&|(`[:space:]])gh[[:space:]]+(secret|variable)([^[:alnum:]_-]|$)' 'G
 check '(^|[;&|(`[:space:]])gh[[:space:]]+release[[:space:]]+(create|delete|delete-asset|edit|upload)([^[:alnum:]_-]|$)' 'リリースの作成・変更・削除はユーザーが行う'
 check '(^|[;&|(`[:space:]])gh[[:space:]]+workflow[[:space:]]+(run|enable|disable)([^[:alnum:]_-]|$)' 'ワークフローの実行・有効化・無効化はユーザーが行う'
 check '(^|[;&|(`[:space:]])gh[[:space:]]+repo[[:space:]]+set-default' 'gh の既定のリポジトリの変更は禁止'
+# gh -R owner/repo のような前置きのオプションがあっても止める。本文の中の「delete-last」（-- なし）には当たらない
+check '(^|[;&|(`[:space:]])gh[[:space:]]+([^;&|]*[[:space:]])?(issue|pr)[[:space:]]+comment([[:space:]][^;&|]*)?[[:space:]]--delete-last([^[:alnum:]_-]|$)' 'コメントの削除（gh issue / pr comment --delete-last）は禁止（消したコメントは戻せないため）'
 check 'git[[:space:]]+remote[[:space:]]+(add|set-url|rename)([[:space:]]|$)' 'push 先（リモート）の追加・変更はユーザーが行う'
 check 'git[[:space:]]+config[[:space:]][^;&|]*(credential|[Ii]nstead[Oo]f|remote\.[^[:space:]]+\.(push)?url)' 'git の認証情報・push 先の URL の設定は禁止'
 # git -c / --config-env で渡す設定は、正規化で消える前の flat で調べる
