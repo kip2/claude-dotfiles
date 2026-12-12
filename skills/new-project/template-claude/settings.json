@@ -37,6 +37,7 @@
       "gh pr comment *",
       "gh pr edit *",
       "gh pr ready *",
+      "gh pr merge *",
       "gh issue create *",
       "gh issue list *",
       "gh issue comment *",
