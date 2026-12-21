@@ -11,9 +11,13 @@ Claude Code の個人設定（`~/.claude`）のうち、残しておきたいも
 | `output-styles/` | 会話の口調（出力スタイル）。`noja.md`（のじゃ口調の老兵）、`yukari.md`（結月ゆかり風）、`hibiki.md`（艦これの響風）、`ump45.md`（ドルフロの UMP45 風）、`ninja.md`（忍殺語風）。使う口調は `settings.json` の `outputStyle` で決める |
 | `settings.json` | 権限ルール・サンドボックス・フックなどの設定 |
 | `keybindings.json` | キーボードショートカット |
-| `hooks/` | 危険なコマンドを止める安全フック（`guard-bash.sh` ほか）と、Orca のときだけ `orca.md` を足すフック（`orca-context.sh`） |
+| `hooks/` | 危険なコマンドを止める安全フック（`guard-bash.sh` ほか）、Orca のときだけ `orca.md` を足すフック（`orca-context.sh`）、ステータスライン（`statusline.sh`）、区切りの合図（`break-reminder.sh`） |
 | `skills/new-project/` | 新しいプロジェクトをドキュメント・安全設定付きで始めるスキル |
 | `skills/safety-rules/` | 安全ルールを一覧・追加・点検するスキル |
+| `skills/next/` | `/next`: Obsidian の Vault から「今やる 1 つ」を選び、2 分でできる最初の一歩を出す |
+| `skills/bunkai/` | `/bunkai`: 1 つのタスクを小さな手順に分け、Vault のタスクのノートに `- [ ]` で書く |
+| `skills/oku/` | `/oku`: 思いつきを Vault のホーム.md の「メモ」に 1 行置いて、すぐ作業に戻る |
+| `tests/` | `statusline.sh` と `break-reminder.sh` のテスト（`bash tests/test-adhd-hooks.sh`） |
 
 ## 入れていないもの
 
@@ -93,3 +97,46 @@ env -u ORCA_AGENT_SESSION_ID -u CLAUDE_CODE_ENTRYPOINT bash hooks/orca-context.s
 - 「CLAUDE.md で読めと書くだけでは、Claude が開くと決めたときしか読まない」: https://code.claude.com/docs/en/memory#agents-md
 - SessionStart の matcher・標準出力・`additionalContext`: https://code.claude.com/docs/en/hooks#sessionstart
 - フックは親の環境変数を受け継ぐ・出力は 1 万文字まで: https://code.claude.com/docs/en/hooks#hook-input-and-output
+
+## ADHD の取りかかりを助ける工夫
+
+ADHD があってもタスクをこなしやすくするための工夫（2026-12-21 に入れた）。
+考え方は「頭に置いておかず、外に出して、その場に置く」。医療の助言ではなく、道具と使い方の話だけ。
+
+| | 中身 | 置き場所 |
+|---|---|---|
+| A | 返答の最後に「次の一歩」を 1 つだけ書き、かかりそうな時間を添える。選択肢は 2〜3 個までで、おすすめを 1 つ示す | `CLAUDE.md` |
+| B | `/next`: Vault のホーム.md と `02_Tasks/` から今やる 1 つを選び、2 分でできる最初の一歩を出す（読むだけ） | `skills/next/` |
+| C | `/bunkai`: 1 つのタスクを 3〜7 個の手順に分け、タスクの行の下に字下げした `- [ ]` で書く | `skills/bunkai/` |
+| D | `/oku`: 思いつきをホーム.md の一番下の「メモ」に 1 行置いて、すぐ元の作業に戻る | `skills/oku/` |
+| E | ステータスラインに、今のゴールと、セッションを始めてからの経過時間を出す（例: `🎯 README を直す · ⏱ 1時間05分`） | `hooks/statusline.sh`、`settings.json` の `statusLine` |
+| F | 続けて 50 分ほど作業したら、返答の終わりに「⏸ 区切りどき」と一言出す。作業は止めない | `hooks/break-reminder.sh`、`settings.json` の `hooks.Stop` |
+
+外した案: 決まった時間で止めるタイマー（過集中を切られて嫌がる声が多い）、連続記録・点数（途切れたときに責める気持ちを生みやすい）。
+
+### Vault の場所
+
+B〜D は Obsidian の Vault を読み書きする。Vault の場所は環境変数 `OBSIDIAN_VAULT`、無ければ `~/Documents/main_vault`。
+タスクの書き方は Vault の `90_Rules/タスク管理のルール.md` に従う。
+
+### ステータスライン（E）
+
+- ゴール: そのセッションの TaskCreate のタスク（`~/.claude/tasks/<セッション ID>/`）のうち、終わっていないものの `metadata.goal`。無ければ進行中のタスクの件名（`▶` 付き）。
+- 経過時間: Claude Code がステータスラインに渡す `cost.total_duration_ms`。
+- 取れない値は出さない。読み取りと表示だけで、ファイルは書かない。
+- もともとの `statusLine` は Orca が書いたもの（表示は出さず、使用量を Orca に送るだけ）。`statusline.sh` は、Orca から起動されたときに同じ入力を Orca のスクリプト（`~/.orca/agent-hooks/claude-statusline.sh`、Windows では `.cmd`）にも渡すので、その役目は残る。
+- **注意**: Orca は起動時に `settings.json` を書き直すことがある（`appliedBy: runtime`）。Orca が `statusLine` を自分のものに戻すかは確かめきれていない。Orca の更新や `orca agent hooks off` / `on` のあとは `grep statusline.sh ~/.claude/settings.json` で残っているかを確かめる。
+
+### 区切りの合図（F）
+
+- Stop フック（Claude が返答を終えたとき）で、会話の記録（transcript）の時刻だけを読んで判定する。状態のファイルは書かない。
+- 記録の行と行の間が 15 分以上あいたら、休んだとみなして数え直す。50 分・100 分…の区切りごとに 1 回だけ出る。
+- 出すのは `systemMessage`（画面に一行出るだけ）。Claude への指示にはならず、作業も止めない。
+- 間隔は環境変数で変えられる: `CLAUDE_BREAK_MINUTES`（既定 50）、`CLAUDE_BREAK_GAP_MINUTES`（既定 15）。`settings.local.json` の `env` に書けば、その PC だけ変わる。
+
+### 確かめ方
+
+```bash
+bash tests/test-adhd-hooks.sh                       # E と F のテスト（一時ディレクトリだけを使う）
+bash skills/next/scripts/list-tasks.sh              # B が読むタスクの一覧
+```

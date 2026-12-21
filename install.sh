@@ -16,6 +16,9 @@ TARGETS=(
   hooks
   skills/new-project
   skills/safety-rules
+  skills/next
+  skills/bunkai
+  skills/oku
 )
 
 mkdir -p "$DEST/skills"
