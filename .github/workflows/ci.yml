@@ -10,14 +10,18 @@ name: CI
 on:
   pull_request:
     branches: [develop, main, "batch/**"]
+    # edited は、PR の向き先を変えたときに流し直すため（既定の 3 つでは流れず、前の向き先での成功が残る）。題名・本文の変更でも流れる
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [develop, main]
 
 permissions:
   contents: read
 
+# 古いコミットの CI は、新しい push で止める。edited の実行は、同じコミットの CI を止めない・止められないよう、1 つずつ別にする
+# （止めた実行が残ると、そのコミットは関門を通れなくなる）
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

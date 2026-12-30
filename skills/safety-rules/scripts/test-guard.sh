@@ -137,6 +137,9 @@ g "$work/gitlab" remote add origin https://gitlab.com/test/repo.git
 #   protect（protect に書いた場所を変えた）/ rmspec（仕様を消した）/ morefiles（変更したファイルを全部は読めない）
 #   rvnone・rvfail・rvother・rvold・rvopen・rvhigh・rvlens・rvfailverdict・rvnonote・rvbroken・rvnewer（AI レビューの結果。下の表のとおり）
 #   paged（2 ページ目に .claude/）/ pkgscripts（package.json の scripts を変えた）/ pkgdeps（scripts 以外だけ変えた）
+#   retarget・retargetauto・retargettwice・retargetsame（CI のあとか同じ時刻に、向き先が変わった）/ retargetother（変えたあとは別の CI だけ）/ retargetok・retargetpush（通る）
+#   eventsfail・otherprfail（読めない）/ runsnodate（時刻がない）/ otherpr・otherprold（同じ元のブランチの別の PR が、同じコミット・違うコミット）
+#   otherbranch（別のブランチの PR の CI）/ cidispatch（手で流した CI だけ）
 # gh pr view（gh pr merge の前に、向き先が batch/ かを確かめる）は FAKE_PRVIEW で PR の状態を切り替える：
 #   batch（batch/ 向けで条件を満たす）/ develop・main（向き先が develop・main）/ nobase（向き先が読めない）
 #   cifail（CI が失敗）/ cipending（CI が終わっていない）/ cinone（CI の結果がない）/ draft（下書き）
@@ -176,6 +179,24 @@ S=0123456789abcdef0123456789abcdef01234567
 [ "$1" = api ] && [ "$state" != offline ] || exit 1
 full='[{"type":"deletion","ruleset_id":1},{"type":"non_fast_forward","ruleset_id":1},{"type":"pull_request","ruleset_id":1}]'
 case "$2" in
+  repos/*/issues/*/events*)
+    ev() { printf '[{"event":"labeled","created_at":"2026-01-01T09:00:00Z"},{"event":"%s","created_at":"%s"}]\n' "$1" "$2"; }
+    case "$pr" in
+      eventsfail) exit 1 ;;
+      retarget | retargetok | retargetpush | retargetother) ev base_ref_changed 2026-01-01T02:00:00Z ;;
+      retargetauto) ev automatic_base_change_succeeded 2026-01-01T02:00:00Z ;;
+      retargetsame) ev base_ref_changed 2026-01-01T01:00:00Z ;;
+      retargettwice) ev base_ref_changed 2026-01-01T02:00:00Z; ev base_ref_changed 2026-01-01T04:00:00Z ;;
+      *) echo '[]' ;;
+    esac ;;
+  repos/*/pulls\?*)
+    me="$(printf '{"number":7,"head":{"sha":"%s"}}' "$S")"
+    case "$pr" in
+      otherprfail) exit 1 ;;
+      otherpr) printf '[%s]\n[{"number":8,"state":"closed","head":{"sha":"%s"}}]\n' "$me" "$S" ;;
+      otherprold) printf '[%s,{"number":8,"head":{"sha":"fedcba9876543210fedcba9876543210fedcba98"}}]\n' "$me" ;;
+      *) printf '[%s]\n' "$me" ;;
+    esac ;;
   repos/*/pulls/*/files*)
     case "$pr" in
       mvspec) echo '[{"filename":"vendor/Model.tla","previous_filename":"docs/Model.tla","status":"renamed"}]' ;;
@@ -213,6 +234,7 @@ case "$2" in
     esac
     printf '{"state":"%s","draft":%s,"base":{"ref":"%s","repo":{"default_branch":"%s"}},"head":{"ref":"%s","sha":"%s","repo":{"full_name":"%s"}}%s}\n' \
       "$st" "$draft" "$base" "${default:-develop}" "$head" "$sha" "$owner" "$extra" ;;
+  repos/*/actions/runs/3/jobs*) echo '{"jobs":[{"name":"other","conclusion":"success"}]}' ;; # 別のワークフロー
   repos/*/actions/runs/*/jobs*)
     unit=success
     case "$pr" in
@@ -265,25 +287,34 @@ case "$2" in
     # あとから書かれた結果（2 ページ目）が、前の結果より優先される
     [ "$pr" != rvnewer ] || jq -cn --arg w "$who" '[{id:11,user:{login:$w},body:"<!-- ai-review-gate -->\nやり直し中"}]' ;;
   repos/*/actions/runs*)
+    hb=feature/x; case "$2" in repos/wild/any/*) hb=wild/task ;; esac
+    ok='{"id":1,"status":"completed","conclusion":"success"}'
     case "$pr" in
       runsfail) exit 1 ;;
-      manyruns) echo '{"total_count":140,"workflow_runs":[{"id":1,"status":"completed","conclusion":"success"}]}' ;;
-      cifail) echo '{"workflow_runs":[{"status":"completed","conclusion":"success"},{"status":"completed","conclusion":"failure"}]}' ;;
-      cirunning) echo '{"workflow_runs":[{"status":"in_progress","conclusion":null}]}' ;;
-      cinone) echo '{"workflow_runs":[]}' ;;
-      ciskipped) echo '{"workflow_runs":[{"status":"completed","conclusion":"skipped"}]}' ;;
-      *) echo '{"workflow_runs":[{"id":1,"status":"completed","conclusion":"success"},{"id":2,"status":"completed","conclusion":"skipped"}]}' ;;
-    esac ;;
+      manyruns) o='{"total_count":140,"workflow_runs":['"$ok"']}' ;;
+      cifail) o='{"workflow_runs":['"$ok"',{"status":"completed","conclusion":"failure"}]}' ;;
+      cirunning) o='{"workflow_runs":[{"status":"in_progress","conclusion":null}]}' ;;
+      cinone) o='{"workflow_runs":[]}' ;;
+      ciskipped) o='{"workflow_runs":[{"status":"completed","conclusion":"skipped"}]}' ;;
+      runsnodate) o='{"workflow_runs":[{"id":1,"status":"completed","conclusion":"success","created_at":null}]}' ;;
+      otherbranch) o='{"workflow_runs":[{"id":1,"status":"completed","conclusion":"success","head_branch":"feature/y"}]}' ;;
+      cidispatch) o='{"workflow_runs":[{"id":1,"status":"completed","conclusion":"success","event":"workflow_dispatch"}]}' ;;
+      retargetok | retargettwice) o='{"workflow_runs":['"$ok"',{"id":2,"status":"completed","conclusion":"success","created_at":"2026-01-01T03:00:00Z"}]}' ;;
+      retargetother) o='{"workflow_runs":['"$ok"',{"id":3,"status":"completed","conclusion":"success","created_at":"2026-01-01T03:00:00Z"}]}' ;;
+      retargetpush) o='{"workflow_runs":[{"id":1,"status":"completed","conclusion":"success","event":"push"}]}' ;;
+      *) o='{"workflow_runs":['"$ok"',{"id":2,"status":"completed","conclusion":"skipped"}]}' ;;
+    esac
+    jq -c --arg hb "$hb" '.workflow_runs |= map({event:"pull_request",created_at:"2026-01-01T01:00:00Z",head_branch:$hb} + .)' <<<"$o" ;;
   repos/*/compare/*)
     case "$pr" in behind) echo '{"behind_by":2}' ;; *) echo '{"behind_by":0}' ;; esac ;;
   repos/*/contents/packages/a/package.json*)
-    case "$2" in *ref=develop) t='{"test":"vitest"}' ;; *) t='{"test":"true"}' ;; esac
+    case "$2" in *ref=refs/heads/develop) t='{"test":"vitest"}' ;; *) t='{"test":"true"}' ;; esac
     printf '{"content":"%s"}\n' "$(printf '{"scripts":%s}' "$t" | base64 -w0)" ;;
   repos/*/contents/package.json*)
     scripts='{"check":"npm test","test":"vitest run"}'
     deps='{"x":"1.0.0"}'
     case "$pr:$2" in
-      pkgscripts:*ref=develop | pkgdeps:*ref=develop) ;;
+      pkgscripts:*ref=refs/heads/develop | pkgdeps:*ref=refs/heads/develop) ;;
       pkgscripts:*) scripts='{"check":"true","test":"true"}' ;;
       pkgdeps:*) deps='{"x":"2.0.0"}' ;;
     esac
@@ -1026,6 +1057,126 @@ UNSANDBOXED=true
 check ALLOW auto     "git push origin feature/x"
 check ALLOW auto     "gh pr comment 7 --body-file body.md"
 UNSANDBOXED=false
+
+echo "--- 再レビューで見つかった穴（2026-12-31） ---"
+remote_state ok
+# 重大 1: tag の書き方で、main / develop へ送る
+check DENY auto      "git push origin tag v1:heads/main"
+check DENY auto      "git push -u origin tag v1:heads/develop"
+check DENY auto      "git push origin tag v1:refs/heads/main"
+check DENY auto      "git push origin tag v1:main"
+check DENY auto      "git push origin tag v1:v2"
+check DENY auto      "git push origin tag tag main"
+check DENY auto      "git push origin tag tag v1:heads/main"
+check DENY auto      "git push origin tag -u v1:heads/main"
+check DENY auto      "git push origin tag +v1"
+check DENY auto      "git push origin feature/x tag v1:heads/main"
+check ASK  auto      "git push origin tag"
+check PASS auto      "git push origin tag v1.0.0"
+check PASS auto      "git push origin tag v1.0.0 tag v1.0.1"
+check ASK  auto      "git push origin feature/x:HEAD"
+# 重大 2: 同じコマンドの中で、ブランチや push 先の設定を変えてから送る
+check DENY auto      "git checkout main && git push origin HEAD"
+check DENY auto      "git switch main && git push -u origin HEAD"
+check DENY auto      "git switch main && git push"
+check DENY auto      "git switch main; git push"
+check DENY auto      "git checkout -B main && git push origin HEAD"
+check DENY auto      "git branch -m main && git push"
+check DENY auto      "git symbolic-ref HEAD refs/heads/main; git push origin HEAD"
+check DENY auto      "git symbolic-ref refs/heads/feature/z refs/heads/main; git push origin feature/z"
+check DENY auto      "git config push.default upstream && git push"
+check DENY auto      "git config branch.feature/x.merge refs/heads/main && git push"
+check DENY auto      "git -C . config branch.feature/x.pushRemote other && git push"
+check DENY auto      "git -C $work/auto switch main && git -C $work/auto push"
+check DENY auto      "cd $work/auto && git switch main && git push"
+check DENY auto      "/usr/bin/git switch main && git push"
+check DENY auto      "'git' \"switch\" main && git push"
+check DENY auto      "{ git switch main; } && git push"
+check DENY auto      "(git switch main) && git push"
+check DENY auto      "if git switch main; then git push; fi"
+check DENY auto      "git rebase origin/develop main && git push"
+check DENY auto      "git stash branch main && git push"
+check DENY auto      "git worktree add ../x main && git push"
+check DENY auto      "git fetch --set-upstream origin main && git push"
+check DENY auto      "git log --output=.git/HEAD && git push"
+check ASK  auto      "git switch main && timeout 9 git push origin HEAD"
+check DENY feature   "git switch main && git push origin HEAD"
+check DENY auto      "git switch -c feature/z && git push -u origin feature/z"
+# 何をするか言い切れないコマンドと一緒なら、確認を出す
+check ASK  auto      "timeout 9 git switch main && git push"
+check ASK  auto      "gh pr checkout 7 && git push"
+check ASK  auto      "bash x.sh && git push"
+check ASK  auto      "npm test && git push -u origin feature/x"
+check ASK  auto      "echo 'ref: refs/heads/main' > .git/HEAD; git push"
+check ASK  auto      "cp x .git/HEAD && git push"
+check ASK  auto      "git -c alias.x='!git switch main' x && git push"
+check DENY auto      "echo \$(git switch main) && git push"
+check ASK  auto      "{git,switch,main} && git push"
+check ASK  auto      "for b in main; do git push; done"
+# ブランチを変えないものとは、今までどおり一緒に流せる
+check ALLOW auto     "git status && git push"
+check ALLOW auto     "git branch --show-current && git push -u origin feature/x"
+check ALLOW auto     "git add -A && git commit -m 'a -> b' && git push"
+check ALLOW auto     "git fetch origin && git merge origin/develop && git push"
+check ALLOW auto     "git push -u origin feature/x 2>&1 | tail -3"
+check ALLOW auto     "git push > /dev/null && gh pr view 7"
+check ALLOW auto     "git switch main"
+# 先に別のコマンドで作られた、main を指すブランチの別名
+g "$work/auto" symbolic-ref refs/heads/feature/alias refs/heads/main
+check DENY auto      "git push origin feature/alias"
+check DENY auto      "git push origin feature/x feature/alias"
+# 重大 3: リダイレクトをくっつけた push を混ぜて、数を合わせる
+check ASK  auto      "timeout 9 git push origin heads/main; git push>/dev/null"
+check ASK  auto      "git push>/dev/null; timeout 9 git push origin heads/main"
+check ASK  auto      "timeout 9 git push>/dev/null"
+check DENY automain  "timeout 9 git push>/dev/null"
+check ASK  auto      "watch 'git push origin heads/main'; git -C \"$work/auto\" push"
+check ASK  auto      "echo \"\`timeout 9 git push\`\"; git push>/dev/null"
+# gh api: 短いオプションのまとめ書きと、読み取りを 1 つ混ぜる形
+check DENY auto      "gh api -iXPUT repos/auto/repo/pulls/7/merge"
+check DENY auto      "gh api -iXDELETE repos/auto/repo/git/refs/heads/feature/x"
+check DENY auto      "gh api -iX PUT repos/auto/repo/pulls/7/merge"
+check DENY auto      "gh api -ifx=1 repos/auto/repo/issues"
+check DENY auto      "gh api -X=PUT repos/auto/repo/pulls/7/merge"
+check DENY auto      "gh api -X GET rate_limit; gh api graphql -F query=@m.graphql"
+check DENY auto      "gh api -X GET rate_limit && gh api -iXPUT repos/auto/repo/pulls/7/merge"
+check DENY auto      "gh api -X GET -X PUT repos/auto/repo/pulls/7/merge"
+check DENY auto      "gh api repos/auto/repo/pulls/7/merge --method 'PUT'"
+check DENY auto      "gh api -X \"\$M\" repos/auto/repo/pulls/7/merge"
+check DENY auto      "gh api \$ARGS repos/auto/repo/pulls/7/merge"
+check DENY auto      "gh api {-XPUT,repos/auto/repo/pulls/7/merge}"
+check DENY auto      "gh api \$'-XPUT' repos/auto/repo/pulls/7/merge"
+check DENY auto      "gh -XPUT api repos/auto/repo/pulls/7/merge"
+check DENY auto      "gh -X PUT api repos/auto/repo/pulls/7/merge"
+check DENY auto      "/usr/bin/gh api -iXPUT repos/auto/repo/pulls/7/merge"
+check DENY auto      "timeout 9 gh api -iXPUT repos/auto/repo/pulls/7/merge"
+check DENY auto      "bash -c 'gh api -iXPUT repos/auto/repo/pulls/7/merge'"
+check DENY auto      "gh api -H 'X-HTTP-Method-Override: PUT' repos/auto/repo/pulls/7/merge"
+check DENY auto      "gh api -q .x -iXPUT repos/auto/repo/pulls/7/merge"
+check ALLOW auto     "gh api -i repos/auto/repo/pulls/7"
+check ALLOW auto     "gh api -iXGET repos/auto/repo/pulls/7"
+check ALLOW auto     "gh api --method=get repos/auto/repo/pulls/7 --paginate"
+check ALLOW auto     "gh api repos/auto/repo/pulls --jq '.[] | .title' | head -3"
+check ALLOW auto     "gh api 'repos/auto/repo/pulls?state=all' -q '.[].number'; gh api rate_limit"
+check ALLOW auto     "gh api repos/{owner}/{repo}/pulls"
+check ALLOW auto     "gh api repos/auto/repo/pulls/\$N"
+check ALLOW auto     "gh pr comment 7 --body api; ls -f"
+# gh の途中に挟んだオプションで、マージの関門を通らない形
+check DENY auto      "gh pr --squash=true merge 7 --admin"
+check DENY auto      "gh --admin=true pr merge 7 --squash"
+check DENY feature   "gh pr -s merge 7 --admin"
+# 重大 4: 向き先を変える前の CI や、同じコミットの別の PR の CI を数えない
+for s in retarget retargetauto retargettwice retargetsame retargetother eventsfail runsnodate otherpr otherprfail otherbranch cidispatch; do
+  echo "  （PR の状態: $s）"
+  pr_state "$s"
+  check DENY auto "$M"
+done
+for s in retargetok retargetpush otherprold; do
+  echo "  （PR の状態: $s）"
+  pr_state "$s"
+  check PASS auto "$M"
+done
+pr_state ok
 
 # gh pr view が読めなくても、develop 向けは merge_gate がそのまま判断する（緩みも、止めすぎもしない）
 prview_state offline
