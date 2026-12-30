@@ -141,6 +141,7 @@ g "$work/gitlab" remote add origin https://gitlab.com/test/repo.git
 #   eventsfail・otherprfail（読めない）/ runsnodate（時刻がない）/ otherpr・otherprold（同じ元のブランチの別の PR が、同じコミット・違うコミット）
 #   forkrun（フォークの PR の CI）/ baseforce（向き先が強制 push された）/ evempty・evobj・evbad・selfmissing・treeempty（応答の形が変）
 #   hold2（大文字の Hold）/ pkgbig（package.json が大きすぎて中身が返らない）
+#   nochanged・labelstr・nodraft・evnum（項目が欠けた・型が違う応答）
 #   otherbranch（別のブランチの PR の CI）/ cidispatch（手で流した CI だけ）
 # gh pr view（gh pr merge の前に、向き先が batch/ かを確かめる）は FAKE_PRVIEW で PR の状態を切り替える：
 #   batch（batch/ 向けで条件を満たす）/ develop・main（向き先が develop・main）/ nobase（向き先が読めない）
@@ -187,6 +188,7 @@ case "$2" in
       eventsfail) exit 1 ;;
       evempty) ;;
       evobj) echo '{}' ;;
+      evnum) echo '[1]' ;;
       evbad) ev base_ref_changed "" ;;
       baseforce) ev base_ref_force_pushed 2026-01-01T02:00:00Z ;;
       retarget | retargetok | retargetpush | retargetother) ev base_ref_changed 2026-01-01T02:00:00Z ;;
@@ -195,7 +197,8 @@ case "$2" in
       retargettwice) ev base_ref_changed 2026-01-01T02:00:00Z; ev base_ref_changed 2026-01-01T04:00:00Z ;;
       *) echo '[]' ;;
     esac ;;
-  repos/*/pulls\?*)
+  repos/*/pulls\?state=all\&*)
+    [ "${3:-}" = --paginate ] || exit 1
     me="$(printf '{"number":7,"head":{"sha":"%s"}}' "$S")"
     case "$pr" in
       otherprfail) exit 1 ;;
@@ -225,13 +228,17 @@ case "$2" in
     esac ;;
   repos/*/pulls/*)
     st=open; draft=false; base=develop; head=feature/x; owner=auto/repo; sha=$S; extra=""
+    cf=",\"changed_files\":$("$0" api "repos/x/y/pulls/7/files" | jq -s 'add // [] | length')" # 変更したファイルの一覧と同じ数
     case "$2" in repos/wild/any/*) owner=wild/any; head=wild/task ;; esac
     case "$pr" in
       basedefault) base=main; extra=',"labels":[]'; default=main ;;
       baserelease) base=main; default=develop ;;
+      nochanged) cf="" ;;
+      labelstr) extra=',"labels":"hold"' ;;
+      nodraft) draft=null ;;
       hold2) extra=',"labels":[{"name":"Hold"}]' ;;
       hold) extra=',"labels":[{"name":"hold"}]' ;;
-      morefiles) extra=',"changed_files":3500' ;;
+      morefiles) cf=""; extra=',"changed_files":3500' ;;
       prfail) exit 1 ;;
       closed) st=closed ;;
       draft) draft=true ;;
@@ -240,8 +247,8 @@ case "$2" in
       fork) owner=other/repo ;;
       newsha) sha=fedcba9876543210fedcba9876543210fedcba98 ;;
     esac
-    printf '{"state":"%s","draft":%s,"base":{"ref":"%s","repo":{"default_branch":"%s"}},"head":{"ref":"%s","sha":"%s","repo":{"full_name":"%s"}}%s}\n' \
-      "$st" "$draft" "$base" "${default:-develop}" "$head" "$sha" "$owner" "$extra" ;;
+    printf '{"state":"%s","draft":%s,"base":{"ref":"%s","repo":{"default_branch":"%s"}},"head":{"ref":"%s","sha":"%s","repo":{"full_name":"%s"}}%s%s}\n' \
+      "$st" "$draft" "$base" "${default:-develop}" "$head" "$sha" "$owner" "$extra" "$cf" ;;
   repos/*/actions/runs/3/jobs*) echo '{"jobs":[{"name":"other","conclusion":"success"}]}' ;; # 別のワークフロー
   repos/*/actions/runs/*/jobs*)
     unit=success
@@ -1120,9 +1127,9 @@ check ASK  auto      "bash x.sh && git push"
 check ASK  auto      "npm test && git push -u origin feature/x"
 check ASK  auto      "echo 'ref: refs/heads/main' > .git/HEAD; git push"
 check ASK  auto      "cp x .git/HEAD && git push"
-check ASK  auto      "git -c alias.x='!git switch main' x && git push"
+check DENY auto      "git -c alias.x='!git switch main' x && git push"
 check DENY auto      "echo \$(git switch main) && git push"
-check ASK  auto      "{git,switch,main} && git push"
+check DENY auto      "{git,switch,main} && git push"
 check ASK  auto      "for b in main; do git push; done"
 # ブランチを変えないものとは、今までどおり一緒に流せる
 check ALLOW auto     "git status && git push"
@@ -1295,6 +1302,103 @@ check ALLOW auto     "cat > /tmp/b.md <<'EOF'
 EOF"
 # 関門: フォークの PR の CI・向き先の強制 push・読めない package.json・ラベルの大文字
 for s in forkrun baseforce evbad evobj hold2 pkgbig treeempty selfmissing evempty; do
+  echo "  （PR の状態: $s）"
+  pr_state "$s"
+  check DENY auto "$M"
+done
+pr_state ok
+
+echo "--- 2 周目の見直しで見つかった穴（2026-12-31） ---"
+remote_state ok
+# かっこ・パイプ・|| の中の cd は、外の場所を変えるとは限らない。途中で通った場所も全部見る
+check DENY auto      "cd $work/automain && (cd $work/auto && git status) && git push origin HEAD"
+check DENY auto      "cd $work/automain && git pull && (cd $work/auto && git log -1) && git push"
+check DENY auto      "cd $work/automain || cd $work/auto; git push origin HEAD"
+check DENY auto      "cd $work/automain; cd $work/auto | cat; git push origin HEAD"
+check DENY auto      "pushd $work/automain && (cd $work/auto && git status) && git push"
+check DENY auto      "cd $work/automain && (cd $work/auto && git status) && git commit -m x"
+check DENY auto      "cd $work/automain && (cd $work/auto && git status) && git merge feature/x"
+check DENY auto      "cd $work && (cd $work/auto && git status) && git -C automain push"
+check ALLOW auto     "cd $work/auto && (cd $work/autowip && git status) && git commit -m x"
+# 長いコマンドでも、禁止ルールに当たること（grep が先に終わると、パイプ全体が失敗扱いになっていた）
+long="cat > /tmp/x.md <<'EOF'
+$(for ((i = 0; i < 1500; i++)); do echo "a line of text"; done)
+EOF"
+check DENY auto      "git commit --no-verify -m x
+$long"
+check DENY auto      "gh repo sync auto/repo --force
+$long"
+check DENY auto      "bash -c 'git push origin main'
+$long"
+# 上の 3 つは、起きるかどうかが運に左右されるので、書き方そのものも見る
+if grep -En "printf[^|]*[|] *grep -[A-Za-z]*q" "$hook"; then
+  echo "FAIL  grep -q にパイプで渡している（長いコマンドで、当たっても「当たらない」になる）"; fail=1
+fi
+# main と同じ名前のタグがあっても、main にいると分かること
+mkdir -p "$work/autotag"
+g "$work/autotag" init -b main
+g "$work/autotag" commit --allow-empty -m init
+g "$work/autotag" remote add origin https://github.com/auto/repo.git
+g "$work/autotag" config push.default current
+g "$work/autotag" tag main
+check DENY autotag   "git push"
+check DENY autotag   "git push -u origin"
+check DENY autotag   "git commit -m x"
+check DENY auto      "git -C $work/autotag merge feature/x"
+# 引用符付きのヒアドキュメントの外にある、本物の置き換え
+check DENY automain  "cat > /tmp/b.md <<'EOF'
+hello
+EOF
+cat > /tmp/c.md <<EOF
+use \`git push\` here
+EOF"
+check DENY automain  "cat > /tmp/b.md <<'EOF'
+hello
+EOF
+out=\`git push\`"
+check DENY automain  "bash <<'EOF'
+echo \`git push\`
+EOF"
+# コメントの中の ' で、引用符の対応を読み違えない
+check DENY auto      "# it's a listing
+gh api repos/o/r/labels --jq '
+ .[]
+' --method POST"
+check ALLOW auto     "# it's a listing
+gh api repos/o/r/labels --jq '
+ .[]
+'"
+# サブモジュールも送る設定
+g "$work/autowip" config push.recurseSubmodules on-demand
+check ASK  autowip   "git push"
+g "$work/autowip" config --unset push.recurseSubmodules
+g "$work/autowip" config submodule.recurse true
+check ASK  autowip   "git push"
+g "$work/autowip" config --unset submodule.recurse
+# その場で作る別名・途中のオプション・配列・xargs・ブレース
+check DENY auto      "git -c alias.p=push p origin main"
+check DENY auto      "git -c alias.up='push origin HEAD:main' up"
+check DENY auto      "git config alias.p push && git p origin main"
+check DENY auto      "gh repo --branch main sync auto/repo"
+check DENY auto      "gh repo --yes delete auto/repo"
+check DENY auto      "gh api \"repos/a/b\${args[@]}\""
+check DENY auto      "gh api \"\$@\""
+check ASK  auto      "echo '-X DELETE' | xargs gh api repos/a/b"
+check DENY auto      "{git,push,origin,main}"
+check ALLOW auto     "gh repo view auto/repo"
+# 前に timeout などが付いていても、変数やブレースで隠したサブコマンドを止める
+check DENY auto      "X=merge; timeout 9 gh pr \$X 7 --admin"
+check DENY auto      "bash -c 'X=merge; gh pr \$X 7 --admin'"
+check DENY auto      "timeout 9 gh pr {merge,7}"
+check DENY auto      "gh pr merg? 7 --admin"
+check DENY auto      "P=push; timeout 9 git \$P origin main"
+check DENY auto      "P=push; timeout 9 git -C . \$P origin main"
+check DENY auto      "echo merge | xargs -I{} gh pr {} 7 --admin"
+check ASK  auto      "echo x | xargs -I% gh api repos/a/b/pulls/7/merge %"
+check ALLOW auto     "echo 7 | xargs gh pr view"
+check ALLOW auto     "git log --format=\"\$F\""
+check ALLOW auto     "git for-each-ref && git push"
+for s in nochanged labelstr nodraft evnum; do
   echo "  （PR の状態: $s）"
   pr_state "$s"
   check DENY auto "$M"
