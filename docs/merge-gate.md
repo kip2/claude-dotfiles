@@ -65,7 +65,7 @@
 | 起きていたこと | 直し方 |
 |---|---|
 | 無料プランの非公開リポジトリは GitHub 側の保護がないので、push のたびに確認が出た | 対象のリポジトリなら、main / develop のほかのブランチとタグへのふつうの push は確認なし。main / develop・強制・削除は、対象でも止める |
-| git でないフォルダから `git -C <パス> push` とすると、今いるフォルダで origin を探して止まった | `git -C` と `cd <パス> && …` の先のリポジトリで判断する。`cd x; …` や `cd x \|\| …` のように cd が効いたと言い切れない形は、今いるフォルダでも確かめる |
+| git でないフォルダから `git -C <パス> push` とすると、今いるフォルダで origin を探して止まった | `git -C` と `cd <パス> && …` の先のリポジトリで判断する。`cd x; …` や `cd x \|\| …` や、かっこ・パイプの中の cd のように、効いたと言い切れない形は、今いるフォルダと、途中で通ったフォルダの全部で確かめる |
 | メッセージの本文に「git push」と書いただけで、push とみなして止まった | `orca orchestration` の `--body`、`git commit -m`、`gh pr`・`gh issue` の本文と題名、`grep`・`echo` の文字列は、調べる前に伏せる |
 
 文字列を伏せるのは、中身がコマンドとして動かないと言い切れるときだけ。区切りごとのコマンドが全部、決まった一覧（`MASK_CMD_RE`）にあり、変数・`$(…)`・コメント・ヒアドキュメント・ブレースやワイルドカードがないときに限る。1 つでも外れたら、今までどおり全部を調べる。
@@ -78,7 +78,7 @@
 - 行の継続（`\` と改行）や、`gh pr -R … merge`・`gh pr --squash=true merge` のように途中に挟んだオプションで、検査を抜ける書き方
 - `git push origin tag v1:heads/main` のように、`tag` の後ろの名前に宛先を書く push と、main / develop を指す別名（symbolic-ref）の push
 - push と同じコマンドの中で、ブランチや設定を変えうる git（`switch`・`checkout`・`branch`・`symbolic-ref`・`config`・`rebase`・`stash` など）。フックは、コマンドが動く前の状態で行き先を決めるため。別のコマンドに分ければ通る。一覧を見るだけの形と、`git push && git switch develop` のように push の後ろに順番につないだものは通る
-- 「git push」と書かない push（`git send-pack`・`git-push`・`git subtree push`・`git for-each-repo`）、`gh repo sync`、git / gh のサブコマンドを変数やブレースで書いたもの
+- 「git push」と書かない push（`git send-pack`・`git-push`・`git subtree push`・`git for-each-repo`）、`gh repo sync`、git / gh のサブコマンドを変数やブレースで書いたもの、その場で作る git の別名（`-c alias.…`・`git config alias.…`）
 - `gh api` の書き込み。`-iXPUT` のような短いオプションのまとめ書きも読み、読み取りだと言い切れないもの（変数で始まる単語や、引用符で囲んでいない変数があるもの）は止める。変数を使うなら `gh api "repos/$R/pulls"` のように書く
 
 push と一緒に流すと確認が出るもの: 上のほかで、ブランチや設定を変えないと言い切れないコマンド（`npm test && git push` など）、変数・`$(…)`・ヒアドキュメント・コメント・ファイルへのリダイレクト。変えないと分かっている一覧は `git_keeps_branch` と `mix_segment` にある。**push だけを単独で流せば、確認は出ない。**
@@ -110,7 +110,7 @@ push と一緒に流すと確認が出るもの: 上のほかで、ブランチ�
 - **レビューを本当に流したかは、機械では確かめられない。** フックが見るのは、結果のコメントの形と中身だけ。AI がうその結果を書けば通る。SKILL.md で禁じているが、強制ではない。
 - `REVIEW_PATHS_RE` にない品質の設定（`pyproject.toml`・`Cargo.toml` など）は、変えても止まらない。気になるものは、リポジトリごとに `protect` に書く。
 - どの観点も、同じ AI が見る。同じ見落としをすることがある。
-- フックが見るのは、Claude Code の Bash のコマンド。スクリプトの中に書かれた `gh` は見えない（前からの限界）。コマンドの名前そのものを隠す書き方（`git $'push'`、`G=git; $G push`、シェルの関数、git の alias）も、全部は見つけられない。main / develop を本当に守るのは、GitHub 側の保護（ruleset）。
+- フックが見るのは、Claude Code の Bash のコマンド。スクリプトの中に書かれた `gh` は見えない（前からの限界）。コマンドの名前そのものを隠す書き方（`git $'push'`、`G=git; $G push`、シェルの関数、先に登録してある git の alias）も、全部は見つけられない。main / develop を本当に守るのは、GitHub 側の保護（ruleset）。
 - 関門は、確かめた直後に向き先を変えられると気付けない。`--match-head-commit` が守るのは、先頭のコミットだけ。
 - `batch/` 向けのマージは、向き先を変える前の CI でも止めない（`batch/` から develop への PR で、全部の関門を通す）。
 - 本物の守りを GitHub の側にも置きたいときは、公開のリポジトリの ruleset で `ci-ok` を必須のチェックにする（CI だけ。AI レビューは対象外）。
