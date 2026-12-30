@@ -7,7 +7,6 @@ set -uo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 base="$repo"; [ -d "$repo/global" ] && base="$repo/global" # claude-project-template では global/ の下にある
 install="$base/skills/pr-gate/scripts/install-ci.sh"
-review="$base/skills/pr-gate/scripts/check-review.sh"
 work="$(mktemp -d)" # 終わっても残る
 r="$work/r"
 pass=0; fail=0
@@ -80,14 +79,6 @@ echo 'sig A {}' >"$r/docs/spec/a.als"; g add -A
 expect "TLA+ のほかの仕様は、流し方を書くよう求める" ng "TLA+ のほかの仕様" stage formal
 conf '.stages.formal = {none:"ない"}'
 expect "仕様があるのに formal が none" ng "形式検証の仕様があるのに" stage formal
-
-echo "--- レビューの結果の確認 ---"
-S=0123456789abcdef0123456789abcdef01234567
-sed -n '/^<!-- ai-review-gate -->$/,/^````$/p' "$base/skills/pr-gate/SKILL.md" | sed '$d' | sed "s/<先頭のコミットの SHA（40 桁）>/$S/" >"$work/review.md"
-expect "SKILL.md の例が、そのまま関門を通る形になっている" ok "問題なし" bash "$review" "$work/review.md" "$S"
-expect "違うコミットのレビュー" ng "先頭のコミットと違う" bash "$review" "$work/review.md" "${S/0/1}"
-sed 's/"status": "fixed"/"status": "open"/' "$work/review.md" >"$work/review2.md"
-expect "未対応の指摘" ng "未対応" bash "$review" "$work/review2.md" "$S"
 
 echo
 if [ "$fail" = 0 ]; then echo "すべて成功（$pass 件）"; else echo "失敗 $fail 件 / 成功 $pass 件（$work）"; exit 1; fi

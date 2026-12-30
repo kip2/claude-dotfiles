@@ -1,0 +1,15 @@
+{
+  "small_lines": 60,
+  "light_model": "sonnet",
+  "timeout_minutes": 30,
+  "docs": "\\.(md|mdx|rst|adoc|png|jpe?g|gif|webp)$|(^|/)(LICENSE|LICENSE-MIT|LICENSE-APACHE|COPYING|NOTICE|README|CHANGELOG)(\\.txt)?$",
+  "not_docs": "(^|/)(CLAUDE|AGENTS|GEMINI|SKILL|copilot-instructions)[^/]*\\.md$|(^|/)(\\.[^/]+|agents|skills|output-styles|commands|prompts)/",
+  "code": {
+    "small": ["correctness", "adversarial"],
+    "full": ["correctness", "adversarial", "tests", "scope"]
+  },
+  "security": {
+    "small": ["attack", "privacy"],
+    "full": ["attack", "weakness", "privacy"]
+  }
+}

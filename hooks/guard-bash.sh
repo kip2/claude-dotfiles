@@ -390,6 +390,7 @@ TGT_DIR="$cwd"; TGT_BAD=0; TGT_MOVED=0
 # 「cd <パス> && … && git push」のほかは、cd が効いたかどうかを言い切れないので EXACT=0 にし、cwd と cd の先の両方で判断する
 CD_COUNT=0; CD_FIRST=0; SEG_NO=0; SEP_LOOSE=0
 PU_DIR=(); PU_BAD=(); PU_EXACT=(); PU_ODD=(); PU_ARGS=()
+CM_DIR=(); CM_ARGS=(); CM_ODD=(); CM_EXACT=() # git commit（レビュー役の確認に使う）
 GH_SUB=(); GH_DIR=(); GH_EXACT=()
 seg_exact() { [ "$CD_COUNT" -eq 0 ] || { [ "$CD_COUNT" -eq 1 ] && [ "$CD_FIRST" = 1 ] && [ "$SEP_LOOSE" = 0 ]; }; }
 check_segment() {
@@ -456,6 +457,10 @@ check_segment() {
           args+="${w[k]}"$'\x1f'
         done
         PU_DIR+=("$d"); PU_BAD+=("$u"); PU_EXACT+=("$exact"); PU_ODD+=("$odd"); PU_ARGS+=("$args")
+      elif [ "$sub" = commit ]; then
+        args=""
+        for ((k = k + 1; k < n; k++)); do args+="${w[k]}"$'\x1f'; done
+        CM_DIR+=("$d"); CM_ARGS+=("$args"); CM_ODD+=("$odd"); CM_EXACT+=("$exact")
       fi
       ;;
     gh)
@@ -1066,6 +1071,24 @@ pr_args_ok() { # pr_args_ok <create|comment|edit|ready>
 #   - どのリポジトリでも: main / develop へ入る push と、リモートのブランチ・タグを消す push は止める
 #   - 自動化の対象: main / develop のほかのブランチとタグへの、ふつうの push は確認なし（GitHub 側の保護がない非公開リポジトリでも）
 #   - 対象外: 保護を確かめて、確認を出す
+# ---- レビュー役（bot）の確認。設計は docs/review-bots.md ----
+# 対象は、自動化の対象のリポジトリのうち、.github/merge-gate.json を入れたもの（review.enabled が false なら動かさない）
+REVIEW_BOTS="$(dirname "${BASH_SOURCE[0]}")/review-bots.sh"
+review_repo() { # review_repo <フォルダ> ： レビュー役の対象のリポジトリか。設定が読めないときは止める
+  local rc=0 out
+  git -C "$1" rev-parse --show-toplevel >/dev/null 2>&1 || return 1
+  out="$(timeout 10 bash "$REVIEW_BOTS" enabled -C "$1" 2>&1)" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) deny "レビュー役を動かすかを確かめられないため止めた：${out:-原因不明}" ;;
+  esac
+}
+review_check() { # review_check <役> <フォルダ> <対象...> ： 見終わっていなければ止める。道具が動かない・時間切れも止める
+  local bot="$1" d="$2" out rc=0; shift 2
+  out="$(timeout 10 bash "$REVIEW_BOTS" check "$bot" -C "$d" "$@" 2>&1)" || rc=$?
+  [ "$rc" = 0 ] || deny "${out:-レビュー役の記録を確かめられない（終了コード $rc）}。review-bots スキルの手順で、足りない分だけレビューしてから、もう一度流すこと"
+}
 PUSH_NOW_MSG='確認なしで通すのは、main / develop のほかのブランチかタグを、名前を書いて（または今の作業ブランチのまま）ふつうに push する形だけ。push 先とブランチが正しいかを確かめてから許可すること'
 judge_push() {
   local d="$1" odd="$2" remote="" pd br repo auto=0 tags=0 tagword=0 w i dst def x; local -a refs=()
@@ -1141,6 +1164,14 @@ judge_push() {
 
   if [ "$auto" = 1 ]; then
     protect_check push "$remote" auto
+    if review_repo "$d"; then
+      [ "${#refs[@]}" -gt 0 ] || refs=(HEAD)
+      for w in "${refs[@]}"; do
+        [ "$w" != tag ] || continue
+        x="${w%%:*}"; [ "$x" != @ ] || x=HEAD
+        review_check security "$d" --pr "$x"
+      done
+    fi
     [ "$odd" = 0 ] || ask_later "自動化の対象のリポジトリ（$repo）だが、$PUSH_NOW_MSG"
   else
     protect_check push "$remote"
@@ -1176,9 +1207,9 @@ pkg_scripts() { # pkg_scripts <owner/repo> <ref> <パス>
 #   6. ユーザーが見るファイル（REVIEW_PATHS_RE、merge-gate.json の protect、テストと仕様の削除、package.json の scripts）を変えていない
 #   7. テスト: 向き先のブランチの .github/merge-gate.json に書かれた、単体・結合・形式検証・静的な点検・秘密の検査の
 #      ジョブが、全部成功している（skipped は不可）。仕様のファイルがあるのに、形式検証を「なし」にはできない
-#   8. AI レビュー: リポジトリの持ち主が書いた、その SHA のレビュー結果のコメントがあり、観点がそろい、重大な指摘が残っていない（review-gate.jq）
+#   8. AI レビュー: リポジトリの持ち主が書いた、その SHA のレビュー結果のコメントがあり、2 つのレビュー役の観点がそろい、重大な指摘が残っていない（review-gate.jq）
 merge_gate() {
-  local repo n sha pr base runs cmp files reason bad head_scripts base_scripts manifest jobs id tree specs review
+  local repo n sha pr base runs cmp files reason bad head_scripts base_scripts manifest jobs id tree specs review rcfg docs_only lines mbase
   local re='^[[:blank:]]*gh[[:blank:]]+pr[[:blank:]]+merge[[:blank:]]+([0-9]+)[[:blank:]]+--(squash|merge)([[:blank:]]+--delete-branch)?[[:blank:]]+--match-head-commit[[:blank:]]+([0-9a-f]{40})[[:blank:]]*$'
 
   repo="$(target_repo pr "")"
@@ -1278,13 +1309,20 @@ merge_gate() {
   [ -z "$reason" ] || deny "PR #$n はマージできない：$reason"
 
   # AI レビュー: リポジトリの持ち主のアカウントが書いた、いちばん新しい結果のコメントだけを見る（ほかの人のコメントは信用しない）
+  # どの観点が要るかは、コメントの言い分ではなく、GitHub から読んだ変更したファイルで決める
+  rcfg="$(jq -c --argjson m "$manifest" '. * ($m.review // {})' "$(dirname "$REVIEW_GATE_JQ")/review-bots.json" 2>/dev/null)" || deny "レビュー役の設定（review-bots.json）が読めないため止めた"
+  docs_only="$(jq -rs --argjson c "$rcfg" '(add // []) | length > 0 and all(.[]; [.filename, (.previous_filename // empty)] | all((test($c.docs)) and (test($c.not_docs) | not)))' <<<"$files" 2>/dev/null)" || docs_only=""
+  lines="$(jq -rs --argjson c "$rcfg" '[(add // [])[] | select([.filename, (.previous_filename // empty)] | all((test($c.docs)) and (test($c.not_docs) | not)) | not) | (.additions + .deletions)] | add // 0' <<<"$files" 2>/dev/null)" || lines=""
+  mbase="$(jq -r '.merge_base_commit.sha // ""' <<<"$cmp" 2>/dev/null)" || mbase=""
+  [[ "$mbase" =~ ^[0-9a-f]{40}$ ]] || deny "PR #$n と $base の共通の祖先が読めないため止めた"
+  [ -n "$docs_only" ] && [ -n "$lines" ] || deny "PR #$n の変更の大きさが読めないため止めた"
   [ -f "$REVIEW_GATE_JQ" ] || deny "AI レビューの確認に使う $REVIEW_GATE_JQ がないため止めた"
   review="$(gh_get "repos/$repo/issues/$n/comments?per_page=100" --paginate)" || deny "PR #$n のコメントを GitHub から読めないため止めた"
   review="$(jq -rs --arg owner "${repo%%/*}" '
     [(add // [])[] | select(((.user.login // "") | ascii_downcase) == ($owner | ascii_downcase)) | select((.body // "") | startswith("<!-- ai-review-gate -->"))]
     | sort_by(.id) | last | .body // ""' <<<"$review" 2>/dev/null)" || deny "PR #$n のコメントが読めないため止めた"
-  [ -n "$review" ] || deny "PR #$n はマージできない：AI レビューの結果のコメントがない。pr-gate スキルの手順でレビューし、結果を PR に書くこと"
-  reason="$(printf '%s' "$review" | jq -rRs --arg sha "$sha" -f "$REVIEW_GATE_JQ" 2>/dev/null)" || deny "PR #$n の AI レビューの結果が読めないため止めた"
+  [ -n "$review" ] || deny "PR #$n はマージできない：AI レビューの結果のコメントがない。pr-gate スキルの手順で、レビュー役の結果を PR に書くこと"
+  reason="$(printf '%s' "$review" | jq -rRs --arg sha "$sha" --arg base "$mbase" --argjson docs_only "$docs_only" --argjson lines "$lines" --argjson cfg "$rcfg" -f "$REVIEW_GATE_JQ" 2>/dev/null)" || deny "PR #$n の AI レビューの結果が読めないため止めた"
   [ -z "$reason" ] || deny "PR #$n はマージできない（AI レビュー）：$reason"
 
   if simple_cmd; then allow "PR #$n は、マージの関門（テスト・AI レビュー・CI）をすべて通った"; fi
@@ -1344,6 +1382,76 @@ if has '(^|[;&|(`[:space:]])gh[[:space:]]+pr[[:space:]]+merge'; then
   else
     merge_gate
   fi
+fi
+
+# ---- git commit：コードレビュー役が見終わった差分だけを commit させる ----
+# 何が commit されるかを、動かす前に言い切れる形（git add を済ませてから、commit だけを単独で）に限る
+commit_form() { # commit_form ： PA（commit の引数）を見て、FORM に --staged か --amend を入れる。言い切れない形なら失敗
+  local i j w c
+  FORM=--staged
+  for ((i = 0; i < ${#PA[@]}; i++)); do
+    w="${PA[i]}"
+    case "$w" in
+      --amend) FORM=--amend ;;
+      --message | --file | --author | --date | --template | --reuse-message | --reedit-message | --fixup | --squash | --trailer | --cleanup) i=$((i + 1)) ;;
+      --message=* | --file=* | --author=* | --date=* | --template=* | --reuse-message=* | --reedit-message=* | --fixup=* | --squash=* | --trailer=* | --cleanup=*) ;;
+      --edit | --no-edit | --signoff | --no-signoff | --allow-empty | --allow-empty-message | --quiet | --verbose | --dry-run | --short | --status | --no-status | --reset-author | --gpg-sign | --gpg-sign=* | --no-gpg-sign) ;;
+      --*) return 1 ;; # --all・--patch・--only など（省略形も）、何が入るかを変えるもの
+      -*)
+        for ((j = 1; j < ${#w}; j++)); do
+          c="${w:j:1}"
+          case "$c" in
+            a | p | i | o) return 1 ;;
+            m | F | C | c | t) [ $((j + 1)) -lt "${#w}" ] || i=$((i + 1)); break ;;
+            S | u) break ;;
+          esac
+        done ;;
+      *) return 1 ;; # ファイルの名前・リダイレクト
+    esac
+  done
+}
+COMMIT_MSG='このリポジトリでは、commit の前にコードレビュー役が差分を見る。先に git add を済ませ、git commit だけを単独で流すこと（-a・ファイルの名前・リダイレクト・変数・環境変数・ほかのコマンドとのつなぎは使わない。長いメッセージは、ファイルに書いて -F で渡す）'
+# 展開で別のことが動く形がないか。"$(cat <<'EOF' … EOF)" でメッセージを渡す形だけは、中が動かないので認める
+# COMMIT_TEXT に、その本文を除いたコマンドを入れる
+commit_static() {
+  local s="$raw_cmd" pre tag body
+  COMMIT_TEXT="$cmd"
+  if [[ "$s" == *"\$(cat <<'"* ]]; then
+    pre="${s%%\$(cat <<\'*}"; body="${s#"$pre"\$(cat <<\'}"
+    tag="${body%%\'*}"
+    [[ "$tag" =~ ^[A-Za-z_]+$ ]] || return 1
+    body="${body#*$'\n'}"
+    # 目印だけの行が最初に出た所で終わる。その後ろは ) から始まる
+    [[ $'\n'"$body" == *$'\n'"$tag"$'\n'* ]] || return 1
+    body=$'\n'"$body"; body="${body#*$'\n'"$tag"$'\n'}"
+    s="$pre$body"
+    COMMIT_TEXT="$(printf '%s' "$s" | tr -d "\"'\\\\" | strip_cmd_paths | strip_git_globals)"
+  fi
+  case "$s" in *[\$\`]*) return 1 ;; esac
+  tokenize "$raw_cmd"; [ "$T_GLOB" = 0 ]
+}
+commit_dirs() { # commit の行き先になりうるフォルダ
+  printf '%s\n' "${CM_DIR[@]}"
+  for i in "${!CM_EXACT[@]}"; do if [ "${CM_EXACT[i]}" = 0 ]; then printf '%s\n' "$cwd"; fi; done
+}
+cm_static=1; commit_static || cm_static=0
+n1="$(printf '%s' "$COMMIT_TEXT" | grep -Eo 'git[[:space:]]+commit([[:space:]]|$)' | wc -l || true)"
+if [ "${#CM_DIR[@]}" -gt 0 ] || [ "$n1" -gt 0 ]; then
+  while IFS= read -r d; do
+    [ -n "$d" ] && [ -d "$d" ] && review_repo "$d" || continue
+    JD="$d"
+    in_automation_list "$(target_repo push "")" || continue
+    if [ -e "$(git -C "$d" rev-parse --path-format=absolute --git-path MERGE_HEAD)" ]; then continue; fi # 取り込みの結果は、push の前と PR で見る
+    # 見つけた commit が 1 つで、それだけのコマンドか（timeout・bash -c などの中の commit は、単語に分けても見つからない）
+    if [ "${#CM_DIR[@]}" -ne 1 ] || [ "$n1" -gt 1 ] || [ "${CM_ODD[0]}" = 1 ] || [ "${CM_EXACT[0]}" = 0 ] || [ $((SEG_NO - CD_COUNT)) -ne 1 ] \
+      || has '(^|[;&|(`[:space:]])GIT_[A-Z_0-9]+=' || [ "$cm_static" = 0 ]; then
+      deny "$COMMIT_MSG"
+    fi
+    PA=(); IFS=$'\x1f' read -r -d '' -a PA <<<"${CM_ARGS[0]}" || true
+    [ "${#PA[@]}" -eq 0 ] || [ "${PA[-1]}" != $'\n' ] || unset 'PA[-1]'
+    commit_form || deny "$COMMIT_MSG"
+    review_check code "$d" "$FORM"
+  done < <({ commit_dirs; [ "$n1" -le "${#CM_DIR[@]}" ] || printf '%s\n' "$cwd"; } | sort -u)
 fi
 
 # ---- git push ----
