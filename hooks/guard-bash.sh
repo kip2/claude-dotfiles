@@ -227,7 +227,9 @@ TARGET_SUB_RE='^(commit|merge|cherry-pick|revert|am|rebase)$'
 # raw_cmd を単語に分ける。TOKS に単語、TBAD に「展開できないもの（$ ` ~ を含む）か」を入れる。
 # ; & | ( ) と改行は区切り（";"、TBAD は S）にする
 tokenize() {
-  local s="$1" n=${#1} i=0 c cur="" has=0 bad=0 q=""
+  local LC_ALL=C # 1 バイトずつ見る（区切りはすべて ASCII なので結果は同じ。長いコマンドで文字の位置を数え直す遅さを避ける）
+  local s="$1" i=0 c cur="" has=0 bad=0 q=""
+  local n=${#s}
   TOKS=(); TBAD=()
   while [ "$i" -lt "$n" ]; do
     c="${s:i:1}"
@@ -360,6 +362,467 @@ if printf '%s' "$flat" | grep -Eq '(^|[^[:alnum:]_.-])git([^[:alnum:]_.-]|$)'; t
     fi
   done
   [ "${#SEG_W[@]}" -eq 0 ] || check_segment
+fi
+
+# ---- AI に渡さないデータ ----
+# Claude に読ませてはいけないデータに触れる操作を止める。何を止めるかは、git に入れない一覧
+# ~/.claude/private/ の paths.txt（場所）・tools.txt（道具とページ）・guards.txt（保護ファイル）で決める。
+# 一覧がなければ何もしない。書き方の見本は、このリポジトリの private-example/ にある。
+# 止めるもの：
+#   1. 対象の場所を指すコマンド（相対パス・cd の先・ワイルドカード・シンボリックリンクも解いて確かめる）
+#   2. 対象を含む親フォルダを、まるごと読む・写すコマンド（grep -r、tar、cp -r など）
+#   3. サンドボックスを外して（dangerouslyDisableSandbox）、対象の近くで動かすコマンド（git・gh・orca を除く）
+#   4. 対象のデータを開く道具とページ（tools.txt）の実行。nohup・systemd-run などで切り離す形も
+#      （中身を読む・編集する・git で扱うのは止めない）
+#   5. 保護ファイル（guards.txt）の書き換えと、保護のない古い版の取り出し
+#   6. ファイル用のツール（Read・Edit・Write・Grep・Glob など）と MCP のツールで、対象を指すもの
+# スクリプトが自分で開くファイルは、ここからは見えない。そこはサンドボックスの denyRead が守る。
+PRIV_MSG='AI に渡さないデータ（~/.claude/private）の守り。このデータはユーザーが自分のターミナルで扱う。別の方法で読もうとせず、必要ならユーザーに頼むこと'
+
+priv_list() { # 一覧ファイルから、コメント・空行・前後の空白を除いて出す
+  [ -f "$1" ] || return 0
+  sed -E -e '/^[[:space:]]*#/d' -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//' -e '/^$/d' "$1"
+}
+PRIV_PATHS=()  # 場所（親フォルダをまるごと読むコマンドも止める）
+PRIV_DIRECT=() # 場所（direct: 付き。そこを直接指すコマンドだけ止める）
+PRIV_NAMES=()  # フォルダの名前
+PRIV_PATS=()   # ファイルの名前のパターン（* を含む）
+PRIV_RES=()    # 同じものの正規表現
+PRIV_TOOLS=(); PRIV_GUARDS=(); PRIV_RAW=()
+while IFS= read -r line; do
+  direct=0
+  case "$line" in direct:*) direct=1; line="${line#direct:}" ;; esac
+  case "$line" in
+    '~/'* | /*)
+      p="${line/#\~\//$HOME/}"; p="${p%/}"
+      if [ "$direct" = 1 ]; then PRIV_DIRECT+=("$p"); else PRIV_PATHS+=("$p"); fi
+      PRIV_RAW+=("$p")
+      case "$p" in "$HOME"/*) PRIV_RAW+=("~/${p#"$HOME"/}" "\$HOME/${p#"$HOME"/}" "\${HOME}/${p#"$HOME"/}") ;; esac
+      r="$(realpath -m -- "$p" 2>/dev/null || true)"
+      if [ -n "$r" ] && [ "$r" != "$p" ]; then
+        if [ "$direct" = 1 ]; then PRIV_DIRECT+=("$r"); else PRIV_PATHS+=("$r"); fi
+        PRIV_RAW+=("$r")
+      fi ;;
+    *'*'*)
+      PRIV_PATS+=("$line")
+      p="${line//./\\.}"; PRIV_RES+=("${p//\*/[^/[:space:]\"\']*}") ;;
+    *) PRIV_NAMES+=("${line%/}") ;;
+  esac
+done < <(priv_list "$HOME/.claude/private/paths.txt")
+while IFS= read -r line; do PRIV_TOOLS+=("$line"); done < <(priv_list "$HOME/.claude/private/tools.txt")
+while IFS= read -r line; do PRIV_GUARDS+=("$(realpath -m -- "${line/#\~\//$HOME/}")"); done < <(priv_list "$HOME/.claude/private/guards.txt")
+
+# 絶対パス（ワイルドカード入りでもよい）と対象の場所の関係を REL に入れる
+#   under: 対象そのものか、その中 / above: 対象を含む親 / near: 対象と同じフォルダの中 / none: 関係なし
+priv_rel() {
+  local q i m n; local -a a b
+  REL=none
+  IFS=/ read -ra a <<<"${1#/}"
+  for q in "${PRIV_DIRECT[@]}"; do
+    IFS=/ read -ra b <<<"${q#/}"
+    i=0
+    while [ "$i" -lt "${#a[@]}" ] && [ "$i" -lt "${#b[@]}" ]; do
+      # shellcheck disable=SC2053
+      [[ "${b[i]}" == ${a[i]} ]] || break
+      i=$((i + 1))
+    done
+    if [ "$i" -eq "${#b[@]}" ]; then REL=under; return 0; fi
+  done
+  for q in "${PRIV_PATHS[@]}"; do
+    IFS=/ read -ra b <<<"${q#/}"
+    i=0; m=1; n=${#b[@]}
+    while [ "$i" -lt "${#a[@]}" ] && [ "$i" -lt "$n" ]; do
+      if [ "${a[i]}" = '**' ]; then REL=under; return 0; fi
+      # shellcheck disable=SC2053 # 右側はワイルドカードとして比べる
+      if ! [[ "${b[i]}" == ${a[i]} ]]; then m=0; break; fi
+      i=$((i + 1))
+    done
+    if [ "$m" = 1 ] && [ "${#a[@]}" -ge "$n" ]; then REL=under; return 0; fi
+    if [ "$m" = 1 ]; then REL=above
+    elif [ "$i" -eq $((n - 1)) ] && [ "$REL" = none ] && [ "${q%/*}" != "$HOME" ] && [ -n "${q%/*}" ]; then REL=near; fi
+  done
+}
+
+priv_deny() { deny "$1 は止めた。$PRIV_MSG"; }
+
+# 作業フォルダ・cd の先・git -C の先を覚える。どれを基準にした相対パスかは決めつけず、全部で確かめる
+PRIV_DIRS=(); PRIV_DIR_REL=none
+priv_add_dir() {
+  local d
+  d="$(realpath -m -- "$1" 2>/dev/null || true)"
+  [ -n "$d" ] || return 0
+  PRIV_DIRS+=("$d")
+  priv_rel "$d"
+  case "$REL" in
+    under) priv_deny '対象の場所の中でのコマンド' ;;
+    above | near) if [ "$d" != "$HOME" ] && [ "$d" != / ]; then PRIV_DIR_REL=near; fi ;;
+  esac
+}
+
+# コマンドの単語を、パスとして PRIV_DIRS のそれぞれから解き、PATH_REL に一番近い関係を入れる。対象の中なら止める
+priv_word_rel() {
+  local w="$1" piece d r need=0; local -a pieces=() full=()
+  PATH_REL=none
+  case "$w" in *$'\n'*) return 0 ;; esac
+  [ "${#w}" -le 1000 ] || return 0
+  IFS='=<>@,:' read -ra pieces <<<"$w"
+  pieces+=("$w")
+  for piece in "${pieces[@]}"; do
+    case "$piece" in
+      '') continue ;;
+      '~') piece="$HOME" ;;
+      '~/'*) piece="$HOME/${piece#\~/}" ;;
+      '$HOME'*) piece="$HOME${piece#\$HOME}" ;;
+      '${HOME}'*) piece="$HOME${piece#\$\{HOME\}}" ;;
+    esac
+    case "$piece" in
+      /*) full+=("$piece") ;;
+      *) for d in "${PRIV_DIRS[@]}"; do full+=("$d/$piece"); done ;;
+    esac
+  done
+  [ "${#full[@]}" -gt 0 ] || return 0
+  # realpath を呼ぶのは、リンクや .. やワイルドカードを解く必要があるときだけ（長いコマンドで遅くならないように）
+  for d in "${full[@]}"; do
+    case "$d" in
+      *./* | *. | *//* | *['*?[']*) need=1 ;;
+      *) # まだないファイルでも、上のフォルダが（リンクの先に）あれば解く。基準のフォルダは解いた後なので除く
+        if [ -e "$d" ] || [ -L "$d" ]; then need=1
+        else case " ${PRIV_DIRS[*]} " in *" ${d%/*} "*) ;; *) if [ -d "${d%/*}" ] && [ -n "${d%/*}" ]; then need=1; fi ;; esac; fi ;;
+    esac
+  done
+  if [ "$need" = 1 ]; then mapfile -t full < <(realpath -m -- "${full[@]}" 2>/dev/null || true); fi
+  for r in "${full[@]}"; do
+    for d in "${PRIV_GUARDS[@]}"; do
+      # shellcheck disable=SC2053
+      if [[ "$d" == $r ]]; then GUARD_HIT=1; elif [[ "$d" == "$r"/* ]] && [ "$r" != / ]; then GUARD_DIR_HIT=1; fi
+    done
+    # ワイルドカードは実際に広げて、対象の名前のファイルに当たらないかを見る（** と、2 つより多い * は広げない）
+    case "$r" in
+      *'**'* | *[*?[]*/*[*?[]*/*[*?[]*) ;;
+      *[*?[]*) if [ "${#PRIV_PATS[@]}" -gt 0 ]; then while IFS= read -r d; do priv_check_name "$d"; done < <(compgen -G "$r" || true); fi ;;
+    esac
+    priv_rel "$r"
+    case "$REL" in
+      under) priv_deny "対象の場所を指すコマンド（$w）" ;;
+      above) PATH_REL=above ;;
+      near) if [ "$PATH_REL" = none ]; then PATH_REL=near; fi ;;
+    esac
+  done
+}
+
+priv_check_name() { # ファイルの名前が、一覧のパターンに当たるなら止める
+  local n
+  for n in "${PRIV_PATS[@]}"; do
+    # shellcheck disable=SC2053
+    if [[ "${1##*/}" == $n ]]; then priv_deny "対象の名前（$n）のファイルを含むコマンド"; fi
+  done
+}
+
+# 保護ファイルと、保護のない古い版を守る（git の単語は w に入っている）
+priv_git_guard() { # priv_git_guard <git の引数...>
+  local g top common rel d dc x sub="" rev hit=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -C | -c | --git-dir | --work-tree | --namespace) shift; [ $# -gt 0 ] && shift || true ;;
+      -*) shift ;;
+      *) sub="$1"; shift; break ;;
+    esac
+  done
+  case "$sub" in checkout | switch | restore | show | archive | worktree | cat-file | read-tree | reset | revert | bisect) ;; *) return 0 ;; esac
+  for g in "${PRIV_GUARDS[@]}"; do
+    top="$(git -C "${g%/*}" rev-parse --show-toplevel 2>/dev/null)" || continue
+    common="$(git -C "$top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || continue
+    rel="${g#"$top"/}"
+    for d in "${PRIV_DIRS[@]}"; do
+      dc="$(git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+      if [ "$dc" = "$common" ]; then hit=1; fi
+    done
+    [ "$hit" = 1 ] || continue
+    for x in "$@"; do
+      rev="${x#--source=}"; rev="${rev%%:*}"
+      case "$rev" in '' | -*) continue ;; esac
+      if [ "$sub" = show ] || [ "$sub" = cat-file ]; then case "$x" in *:*) ;; *) continue ;; esac; fi
+      git -C "$top" rev-parse -q --verify "$rev^{commit}" >/dev/null 2>&1 || continue
+      if [ "$sub" = revert ]; then
+        if git -C "$top" diff-tree --no-commit-id --name-only -r -z "$rev" 2>/dev/null | tr '\0' '\n' | grep -qxF -- "$rel"; then
+          priv_deny "保護（$rel）を変えたコミットの取り消し"
+        fi
+      elif ! git -C "$top" cat-file -e "$rev:$rel" 2>/dev/null; then
+        priv_deny "保護（$rel）が入る前の版（$rev）の取り出し（git $sub）"
+      fi
+    done
+  done
+}
+
+PRIV_DETACH_RE='^(nohup|setsid|systemd-run|at|batch|crontab|tmux|screen|disown|daemonize|start-stop-daemon|dtach|abduco)$'
+PRIV_GUARD_VIEW_RE='^(cat|head|tail|less|more|bat|grep|egrep|fgrep|ugrep|rg|ag|sed|awk|git|ls|wc|diff|cmp|stat|file|nl|echo|printf|gh|orca|orca-ide|node|prettier|eslint|cd|pushd|find)$'
+PRIV_VIEW_RE='^(cat|head|tail|less|more|bat|sed|awk|grep|egrep|fgrep|ugrep|rg|ag|git|ls|wc|diff|cmp|cp|mv|echo|printf|stat|file|chmod|touch|jq|test|\[|sort|uniq|nl|tee|rm|cd|pushd|prettier|eslint|gh|orca|orca-ide)$'
+PRIV_SH_RE='^((ba|z|da|fi|k)?sh|eval)$'
+
+priv_segment() { # priv_segment <深さ> <単語...>
+  local depth="$1"; shift
+  local -a w=() o=("$@") rels=()
+  local x n t k=0 i base esc excl=0 skip=0 sh=0 rec=0 implied=0 last seen=0 opts="" line_all viewer=0 GUARD_HIT=0 GUARD_DIR_HIT=0 g prev
+  # 前に付く VAR=x・command・env などは読み飛ばす（中のパスは確かめる）
+  while [ "$k" -lt "${#o[@]}" ]; do
+    case "${o[k]}" in
+      command | builtin | env | exec | nice | nohup | time | '{' | '}' | '!' | then | do | else | if | while | until) k=$((k + 1)) ;;
+      *) if [[ "${o[k]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then priv_check_text "${o[k]}"; priv_word_rel "${o[k]}"; k=$((k + 1)); else break; fi ;;
+    esac
+  done
+  [ "$k" -lt "${#o[@]}" ] || return 0
+  base="${o[k]##*/}"
+  # 対象を除く指定（--exclude-dir=private-data、-g '!private-data/**' など）は、触れない印なので判定から外す
+  for x in "${o[@]:k}"; do
+    if [ "$skip" = 1 ]; then
+      skip=0
+      case "$x" in '!'*) excl=1; continue ;; *) w+=("-g") ;; esac
+    fi
+    case "$x" in
+      -g | --glob) skip=1 ;;
+      --exclude=* | --exclude-dir=* | --glob='!'* | -g'!'* | ':!'* | ':(exclude)'*)
+        for n in "${PRIV_NAMES[@]}"; do case "$x" in *"$n"*) excl=1 ;; esac; done
+        for n in "${PRIV_PATHS[@]}"; do case "$x" in *"${n##*/}"*) excl=1 ;; esac; done ;;
+      *) w+=("$x") ;;
+    esac
+  done
+  [ "${#w[@]}" -gt 0 ] || return 0
+
+  for x in "${w[@]}"; do
+    priv_check_text "$x"
+    if [[ "${x##*/}" =~ $PRIV_SH_RE ]]; then sh=1; fi
+  done
+  # cd・git -C・tar -C の先を、以後の基準に足す
+  i=1
+  while [ "$i" -lt "${#w[@]}" ]; do
+    case "$base:${w[i]}" in
+      cd:-* | pushd:-*) ;;
+      cd:* | pushd:*) priv_dir_from "${w[i]}"; break ;;
+      git:-C | tar:-C | tar:--directory | make:-C | npm:--prefix) i=$((i + 1)); priv_dir_from "${w[i]:-}" ;;
+      git:-C?* | tar:-C?*) priv_dir_from "${w[i]#-C}" ;;
+    esac
+    i=$((i + 1))
+  done
+
+  # 道具の実行（見る・編集する・git などのコマンドの引数に出てくるだけなら止めない）
+  line_all=" ${w[*]} "
+  if [[ "$base" =~ $PRIV_VIEW_RE ]]; then viewer=1; fi
+  # orca は、ほかの端末で動かす・ブラウザで開くことができるので、連絡などの命令だけを「見るだけ」とみなす
+  case "$base" in orca | orca-ide) [[ "${w[1]:-}" =~ ^(orchestration|worktree|reference|search|status)$ ]] || viewer=0 ;; esac
+  # 切り離して動かすコマンドがあれば、道具の名前がどこに出てきても止める（echo "node …" | at now など）
+  if [ "$PRIV_DETACH" = 1 ]; then viewer=0; fi
+  if [ "$viewer" = 0 ] && ! { [ "$base" = find ] && ! [[ "$line_all" =~ [[:space:]]-(exec|execdir|ok|okdir)[[:space:]] ]]; } \
+     && ! [[ "$line_all" =~ ^" "node" "(--check|-c)" " ]]; then
+    for t in "${PRIV_TOOLS[@]}"; do
+      case "$line_all" in *"$t"*) ;; *) continue ;; esac
+      esc="${t//./\\.}"
+      if printf '%s' "$line_all" | grep -Eq -- "(^|[]/[:space:]\"'\`(=[])${esc}([^[:alnum:]_.-]|\$)"; then
+        priv_deny "対象のデータを開く道具・ページ（$t）を動かす・開くコマンド"
+      fi
+    done
+  fi
+
+  # 引用符の中に別のコマンドを書く形（bash -c "..." / eval "..."）は、中も同じように調べる
+  if [ "$sh" = 1 ] && [ "$depth" -lt 3 ]; then
+    for x in "${w[@]:1}"; do case "$x" in *[[:space:]]*) priv_scan "$x" $((depth + 1)) ;; esac; done
+  fi
+
+  for x in "${w[@]}"; do priv_word_rel "$x"; rels+=("$PATH_REL"); done
+
+  # 保護ファイル：見るだけのコマンドのほかは止める
+  for g in "${PRIV_GUARDS[@]}"; do
+    case "$line_all" in *"${g##*/}"*) if ! [[ "$base" =~ $PRIV_GUARD_VIEW_RE ]]; then priv_deny "保護ファイル（${g##*/}）を書き換えうるコマンド"; fi ;; esac
+  done
+  if [ "$GUARD_HIT" = 1 ]; then
+    prev=""
+    for x in "${w[@]}"; do
+      case "$prev" in *'>' | *'>|') case "$x" in *"/"* | *.*) priv_deny '保護ファイルへの書き込み' ;; esac ;; esac
+      case "$x" in *'>'?*) priv_deny '保護ファイルへの書き込み' ;; esac
+      prev="$x"
+    done
+    if ! [[ "$base" =~ $PRIV_GUARD_VIEW_RE ]] \
+      || { [[ "$base" =~ ^(sed|awk)$ ]] && [[ "$line_all" =~ " "(-[a-zA-Z]*i|--in-place) ]]; } \
+      || { [ "$base" = git ] && [[ "$line_all" =~ " "(checkout|restore|rm|mv|update-index)" " ]]; }; then
+      priv_deny '保護ファイルを書き換えうるコマンド'
+    fi
+  fi
+  if [ "$GUARD_DIR_HIT" = 1 ] && [ "$base" = mv ]; then
+    i=1; while [ "$i" -lt $((${#w[@]} - 1)) ]; do
+      GUARD_DIR_HIT=0; priv_word_rel "${w[i]}"
+      if [ "$GUARD_DIR_HIT" = 1 ]; then priv_deny '保護ファイルが入ったフォルダの移動'; fi
+      i=$((i + 1))
+    done
+  fi
+  if [ "$base" = git ] && [ "${#PRIV_GUARDS[@]}" -gt 0 ]; then priv_git_guard "${w[@]:1}"; fi
+
+  # Claude と切り離して動かすコマンドは、対象の近くでは止める
+  for x in "${o[@]}"; do
+    if [[ "${x##*/}" =~ $PRIV_DETACH_RE ]] && { [ "$x" = "${o[0]}" ] || [ "$k" -gt 0 ]; }; then
+      if [ "$PRIV_DIR_REL" = near ] || [[ " ${rels[*]} " =~ " "(near|above)" " ]]; then priv_deny "対象の近くで、切り離して動かすコマンド（${x##*/}）"; fi
+    fi
+    break
+  done
+
+  # サンドボックスを外す実行は、対象の近く（同じフォルダ・その親）では git・gh・orca だけにする
+  if [ "$PRIV_UNSANDBOXED" = true ] && ! [[ "$base" =~ ^(git|gh|orca|orca-ide|cd|echo|printf)$ ]]; then
+    if [ "$PRIV_DIR_REL" = near ]; then priv_deny '対象の近くで、サンドボックスを外して動かすコマンド'; fi
+    for x in "${rels[@]}"; do
+      if [ "$x" != none ]; then priv_deny '対象の近くを指して、サンドボックスを外して動かすコマンド'; fi
+    done
+  fi
+
+  # 親フォルダをまるごと読む・写すコマンド
+  [ "$excl" = 0 ] || return 0
+  last=${#w[@]}
+  for x in "${w[@]:1}"; do case "$x" in --*) opts+=" $x " ;; -*) opts+=" ${x} " ;; esac; done
+  case "$base:${w[1]:-}" in git:clone) base=git-clone ;; esac
+  case "$base" in
+    grep | egrep | fgrep | ugrep) if [[ "$opts" =~ " "-[a-zA-Z]*[rR] || "$opts" == *-recursive* ]]; then rec=1; implied=1; fi ;;
+    rg | ag | ack) rec=1; implied=1 ;;
+    find) if [[ "$opts" =~ " "-(exec|execdir|ok|okdir|print0|fprint)" " ]] || [[ "$PRIV_CMD" == *xargs* ]]; then rec=1; implied=1; fi ;;
+    fd) if [[ "$opts" =~ " "(-x|-X|--exec|--exec-batch)" " ]]; then rec=1; implied=1; fi ;;
+    tar) if [[ "${w[1]:-}" =~ ^-?[a-zA-Z]*[cru] || "$opts" == *--create* ]]; then rec=1; fi ;;
+    zip | 7z | 7za | docker | podman) rec=1 ;;
+    diff) if [[ "$opts" =~ " "-[a-zA-Z]*r || "$opts" == *--recursive* ]]; then rec=1; fi ;;
+    git-clone) rec=1 ;;
+    mv | ln | rsync) rec=1; last=$((last - 1)) ;;
+    cp | scp) if [[ "$opts" =~ " "-[a-zA-Z]*[rRa] || "$opts" == *--recursive* || "$opts" == *--archive* ]]; then rec=1; last=$((last - 1)); fi ;;
+    python | python3) if [[ "$line_all" == *http.server* ]]; then rec=1; implied=1; fi ;;
+    git) if [[ "$line_all" =~ " "add" ".*(-f|--force|-[a-zA-Z]*f)" " || "$line_all" == *--no-index* || "$line_all" == *--no-exclude-standard* ]]; then rec=1; implied=1; fi ;;
+  esac
+  [ "$rec" = 1 ] || return 0
+  i=1
+  while [ "$i" -lt "$last" ]; do
+    case "${w[i]}" in -*) i=$((i + 1)); continue ;; esac
+    if [ "${rels[i]}" = above ]; then priv_deny "対象を含むフォルダ（${w[i]}）をまるごと読む・写すコマンド（除くなら --exclude-dir などで外す）"; fi
+    for x in "${PRIV_DIRS[@]}"; do
+      case "${w[i]}" in /*) n="${w[i]}" ;; '~'*) n="${w[i]/#\~/$HOME}" ;; '$HOME'*) n="$HOME${w[i]#\$HOME}" ;; *) n="$x/${w[i]}" ;; esac
+      priv_find_in "$n"
+    done
+    for x in "${PRIV_DIRS[@]}" /; do if [ -e "$x/${w[i]}" ] || [ -e "${w[i]/#\~/$HOME}" ]; then seen=1; fi; done
+    i=$((i + 1))
+  done
+  # 場所を書かないときは、いまいるフォルダが対象になる
+  if [ "$implied" = 1 ] && [ "$seen" = 0 ]; then
+    for x in "${PRIV_DIRS[@]}"; do
+      priv_rel "$x"
+      if [ "$REL" = above ]; then priv_deny "対象を含むフォルダ（$x）をまるごと読むコマンド（除くなら --exclude-dir や -g '!…' で外す）"; fi
+      priv_find_in "$x"
+    done
+  fi
+}
+
+PRIV_FOUND=" "
+priv_find_in() { # まるごと読むフォルダの中に、一覧の名前のものがあれば止める（1 秒・深さ 5 まで探す）
+  local n f; local -a e=()
+  [ -d "$1" ] || return 0
+  case "$PRIV_FOUND" in *" $1 "*) return 0 ;; esac
+  PRIV_FOUND+="$1 "
+  for n in "${PRIV_PATS[@]}"; do e+=(-o -name "$n"); done
+  for n in "${PRIV_NAMES[@]}"; do e+=(-o -type d -name "$n"); done
+  [ "${#e[@]}" -gt 0 ] || return 0
+  f="$(timeout 1 find "$1" -maxdepth 5 \( -name node_modules -o -name .git \) -prune -o \( "${e[@]:1}" \) -print -quit 2>/dev/null || true)"
+  if [ -n "$f" ]; then priv_deny "対象の名前（${f##*/}）を含むフォルダをまるごと読む・写すコマンド（除くなら --exclude-dir などで外す）"; fi
+}
+
+priv_dir_from() { # cd などの先を、覚えているフォルダのそれぞれから解いて足す
+  local p="$1" d; local -a base=("${PRIV_DIRS[@]}")
+  case "$p" in
+    '' | -) return 0 ;;
+    '~') p="$HOME" ;;
+    '~/'*) p="$HOME/${p#\~/}" ;;
+    '$HOME'*) p="$HOME${p#\$HOME}" ;;
+  esac
+  case "$p" in
+    /*) priv_add_dir "$p" ;;
+    *) for d in "${base[@]}"; do priv_add_dir "$d/$p"; done ;;
+  esac
+}
+
+priv_check_text() { # 書かれた文字のまま、対象の名前・パスを探す（python -c "open('private-data/…')" のような中も見る）
+  local n
+  for n in "${PRIV_RAW[@]}"; do
+    case "$1" in *"$n" | *"$n"[!A-Za-z0-9_.-]*) priv_deny "対象の場所（$n）を含むコマンド" ;; esac
+  done
+  for n in "${PRIV_NAMES[@]}"; do
+    case "$1" in
+      "$n" | *"/$n" | *"/$n"[\ \"\'\`]* | *"$n/"* | *[\"\'\`]"$n"[\"\'\`]* | *[{,]"$n"[,}]*) priv_deny "対象のフォルダの名前（$n/）を含むコマンド（文章の中に書いただけなら、文章をファイルに書いて渡す）" ;;
+    esac
+  done
+  for n in "${PRIV_RES[@]}"; do
+    if [[ "$1" =~ $n ]]; then priv_deny "対象の名前のファイル（${BASH_REMATCH[0]}）を含むコマンド"; fi
+  done
+}
+
+# %E6%9C%AC のように書かれた URL を、元の文字に戻す
+priv_decode() {
+  if [[ "$1" =~ %[0-9A-Fa-f]{2} ]]; then printf '%b' "$(printf '%s' "$1" | sed -E -e 's/\\/\\\\/g' -e 's/%([0-9A-Fa-f]{2})/\\x\1/g')"; else printf '%s' "$1"; fi
+}
+
+priv_scan() { # priv_scan <コマンド> <深さ>
+  local idx; local -a t b seg=()
+  tokenize "$1"
+  t=("${TOKS[@]}"); b=("${TBAD[@]}")
+  for idx in "${!t[@]}"; do
+    if [ "${b[idx]}" = S ]; then
+      if [ "${#seg[@]}" -gt 0 ]; then priv_segment "$2" "${seg[@]}"; fi
+      seg=()
+    else
+      seg+=("${t[idx]}")
+    fi
+  done
+  if [ "${#seg[@]}" -gt 0 ]; then priv_segment "$2" "${seg[@]}"; fi
+}
+
+priv_tool() { # priv_tool <ツールの名前> ： Bash のほかのツールの入力を調べる
+  local tool="$1" p g t line GUARD_HIT=0 GUARD_DIR_HIT=0 PATH_REL=none
+  case "$tool" in
+    Read | Edit | MultiEdit | Write | NotebookEdit | Grep | Glob)
+      # 書き込む文章の中身は見ない（場所の名前が出てくるだけの文書やコードは直せるようにする）
+      p="$(jq -r '.tool_input | .file_path // .notebook_path // .path // ""' <<<"$input")"
+      priv_add_dir "$cwd"
+      if [ -n "$p" ]; then
+        priv_check_text "$p"
+        priv_word_rel "$p"
+        priv_check_name "$(realpath -m -- "$p" 2>/dev/null || true)"
+      fi
+      case "$tool" in Edit | MultiEdit | Write | NotebookEdit)
+        if [ "$GUARD_HIT" = 1 ]; then priv_deny '保護ファイルの書き換え'; fi
+        return 0 ;;
+      esac
+      [ "$tool" != Read ] || return 0
+      g="$(jq -r 'if .tool_name == "Glob" then .tool_input.pattern // "" else .tool_input.glob // "" end' <<<"$input")"
+      case "$g" in
+        '!'*) return 0 ;; # 除く指定
+        ?*) priv_check_text "$g" ;;
+      esac
+      if [ "$tool" = Grep ]; then
+        priv_word_rel "${p:-$cwd}"
+        if [ "$PATH_REL" = above ]; then priv_deny '対象を含むフォルダをまるごと探す Grep（path で範囲を絞るか、glob に ! で除く指定を書く）'; fi
+        priv_find_in "${p:-$cwd}"
+      fi ;;
+    *)
+      # MCP など：渡す値の文字の中に、対象の場所・名前・ページが出てくれば止める
+      while IFS= read -r line; do
+        line="$(priv_decode "$line")"
+        priv_check_text "$line"
+        for t in "${PRIV_TOOLS[@]}"; do case "$t:$line" in *.html:*"$t"*) priv_deny "対象のデータを開くページ（$t）を開く操作" ;; esac; done
+      done < <(jq -r '.tool_input // {} | .. | strings' <<<"$input") ;;
+  esac
+}
+
+if [ "${#PRIV_PATHS[@]}" -gt 0 ] || [ "${#PRIV_NAMES[@]}" -gt 0 ] || [ "${#PRIV_TOOLS[@]}" -gt 0 ] \
+  || [ "${#PRIV_DIRECT[@]}" -gt 0 ] || [ "${#PRIV_PATS[@]}" -gt 0 ] || [ "${#PRIV_GUARDS[@]}" -gt 0 ]; then
+  PRIV_UNSANDBOXED="$(jq -r '.tool_input.dangerouslyDisableSandbox // false' <<<"$input")"
+  PRIV_CMD="$(priv_decode "$raw_cmd")"
+  PRIV_DETACH=0
+  if printf '%s' "$raw_cmd" | grep -Eq '(^|[;&|(`[:space:]/"'"'"'])(nohup|setsid|systemd-run|crontab|tmux|screen|disown|daemonize|start-stop-daemon|dtach|abduco)([[:space:]"'"'"';)]|$)|(^|[;&|(`])[[:space:]]*(at|batch)([[:space:]]|$)'; then PRIV_DETACH=1; fi
+  if [ -n "$raw_cmd" ]; then
+    priv_add_dir "$cwd"
+    priv_scan "$PRIV_CMD" 0
+  else
+    priv_tool "$(jq -r '.tool_name // ""' <<<"$input")"
+  fi
 fi
 
 # ---- GitHub 側の保護の確認: push / PR 作成の前に、main / develop の保護が有効かを確かめる ----

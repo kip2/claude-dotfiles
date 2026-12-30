@@ -43,6 +43,15 @@ git clone https://github.com/kip2/claude-dotfiles.git ~/claude-dotfiles
   例外として、remote が 1 つもない（`git remote` が空の）リポジトリでは、これらを許す（GitHub に上げない学習用のリポジトリのため）。
   push と remote の追加は、このときも止める。`--git-dir` や `bash -c` など、対象のリポジトリを確かめられない形は例外にしない。
   `rebase` は権限ルールの確認（ask）を外しているので、この判定が守りになる。
+- AI に渡さないデータは、git に入れない一覧（`~/.claude/private/`）で決める。書き方の見本は `private-example/` にある。
+  - `paths.txt`: データの場所と、ファイルの名前のパターン。
+  - `tools.txt`: そのデータを開く道具とページ。実行する・ブラウザで開くのを止める。
+  - `guards.txt`: 保護ファイル（道具の側で AI からの実行を断るファイル）。書き換えと、それがない古い版の取り出しを止める。
+  - 安全フックは、一覧をその場で読む。Bash のほか、Read・Edit・Write・Grep・Glob などと MCP のツールも見る。
+  - 権限ルールの deny とサンドボックスの `denyRead` は、`skills/safety-rules/scripts/private-settings.sh` が一覧から作る。
+    できた `~/.claude/private/settings.json` を、表示されるコマンドで管理用の設定の置き場所（`/etc/claude-code/managed-settings.d/`）に
+    ユーザーが写すと、すべてのプロジェクトで効く。一覧を変えたら作り直し、`--check` で最新か確かめる。
+  - `denyRead` が効くのは、サンドボックスを有効にしたプロジェクトだけ。スクリプトが自分で開くファイルは、フックからは見えない。
 - `hooks/automation-repos.txt` は自分のリポジトリ名を前提にしている。使い回すときは書き換えること。
 
 ## 口調の切り替え

@@ -149,7 +149,8 @@
       "Bash(docker *)",
       "Edit(~/.claude/settings.json)",
       "Edit(~/.claude/hooks/**)",
-      "Edit(~/.claude/skills/**)"
+      "Edit(~/.claude/skills/**)",
+      "Edit(~/.claude/private/**)"
     ],
     "disableBypassPermissionsMode": "disable"
   },
@@ -159,7 +160,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Monitor|Read|Edit|MultiEdit|Write|NotebookEdit|Grep|Glob|mcp__.*",
         "hooks": [
           {
             "type": "command",
