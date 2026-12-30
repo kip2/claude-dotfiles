@@ -1,0 +1,55 @@
+# マージの関門の CI。PR（develop・main・まとめ用ブランチ batch/〜 向け）と、develop・main への push で動く。
+#   - 何を流すかは .github/merge-gate.json の run に書く。手元でも bash .github/ci/run.sh all で同じものが流れる
+#   - Claude は、ここが全部成功し、AI レビューの結果が PR にあるときだけマージできる（安全フックが確かめる）
+#   - .github/ を変える PR は、ユーザーがマージする
+#
+# 安全の決まり: 権限は contents: read だけ。secrets は使わない。pull_request_target は使わない。外部の Action は SHA で固定する。
+# ci-ok を develop / main の ruleset の必須のチェックにすると、GitHub の側でも止まる（設定はユーザーが行う）。
+name: CI
+
+on:
+  pull_request:
+    branches: [develop, main, "batch/**"]
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  stage:
+    name: ${{ matrix.stage }}
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [unit, integration, formal, static, secrets]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # 秘密の検査で全履歴を調べる
+          persist-credentials: false
+      # 言語の版をそろえるときは、ここに actions/setup-node などを（SHA で固定して）足す
+      - name: ${{ matrix.stage }}
+        run: bash .github/ci/run.sh "$STAGE"
+        env:
+          STAGE: ${{ matrix.stage }}
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [stage]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: すべての段階が成功したか
+        run: |
+          echo "stage: $RESULT"
+          [ "$RESULT" = success ]
+        env:
+          RESULT: ${{ needs.stage.result }}
