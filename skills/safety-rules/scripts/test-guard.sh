@@ -45,6 +45,17 @@ for d in "dev space" "feat space"; do
   g "$work/$d" switch -c develop
 done
 g "$work/feat space" switch -c feature/y
+# main / develop のチェックアウトは、remote のあるリポジトリにする（remote がないと commit・取り込みが許されるため）
+for d in main develop "dev space"; do
+  g "$work/$d" remote add origin https://github.com/test/repo.git
+done
+# remote が 1 つもないリポジトリ。localmain は main、localdev は develop にいる
+mkdir -p "$work/localmain/sub" "$work/localdev"
+for d in localmain localdev; do
+  g "$work/$d" init -b main
+  g "$work/$d" commit --allow-empty -m init
+done
+g "$work/localdev" switch -c develop
 # 自動化の対象のリポジトリ（auto/repo）。auto は作業ブランチ、autowip は作業ブランチではない名前にいる
 mkdir -p "$work/auto" "$work/autowip"
 for d in auto autowip; do
@@ -498,6 +509,39 @@ check ALLOW feature "git -C $work/develop log --oneline -1"
 check ALLOW feature "cd $work/develop && git status"
 check ALLOW feature "cd $work/feature && git rebase --continue"
 check ALLOW empty   "git -C . commit -m init"
+
+echo "--- remote が 1 つもないリポジトリでは、main / develop への commit・取り込みを許す（push は止める） ---"
+check ALLOW localmain "git commit -m x"
+check ALLOW localmain "git merge feature/x"
+check ALLOW localmain "git cherry-pick abc123"
+check ALLOW localmain "git revert abc123"
+check ALLOW localmain "git am x.patch"
+check ALLOW localmain "git rebase feature/x"
+check ALLOW localmain "git commit -m 'eval を足す'"
+check ALLOW localdev  "git commit -am x"
+check ALLOW localdev  "git merge --no-ff feature/x"
+check ALLOW feature   "git -C $work/localmain commit -m x"
+check ALLOW feature   "git -C $work/localmain/sub merge feature/x"
+check ALLOW feature   "cd $work/localdev && git commit -m x"
+check DENY  localmain "git push"
+check DENY  localmain "git push origin main"
+check DENY  localmain "git push https://github.com/test/repo.git HEAD"
+check DENY  localdev  "git push -u origin HEAD"
+check DENY  localmain "git remote add origin https://github.com/test/repo.git"
+check DENY  localmain "git commit -m x && git push"
+check DENY  localmain "git commit --no-verify -m x"
+# 例外は対象のリポジトリごとに見る：remote のあるリポジトリの main / develop を指すと止める
+check DENY  localmain "git -C $work/main commit -m x"
+check DENY  localmain "cd $work/develop && git merge feature/x"
+check DENY  localmain "git commit -m x && git -C ../main commit -m x"
+# 対象を確かめられない形は、例外にしない
+check DENY  localmain "git --git-dir=$work/main/.git commit -m x"
+check DENY  localmain "GIT_DIR=$work/main/.git git commit -m x"
+check DENY  localmain "bash -c 'cd $work/main && git commit -m x'"
+check DENY  localmain "eval 'git -C $work/main commit -m x'"
+check DENY  localmain "echo $work/main | xargs -I{} git -C {} commit -m x"
+check DENY  localmain "git -C $work/nothing commit -m x"
+check DENY  localmain "git -C \$X commit -m x"
 
 echo "--- 引用符で囲んだ全体オプションの値（空白入り）でも、push などの判定をすり抜けない ---"
 check DENY  feature "git -C \"$work/feat space\" push -f origin feature/y"

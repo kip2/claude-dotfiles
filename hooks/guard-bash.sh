@@ -185,6 +185,18 @@ PROTECT_MSG='main / develop には直接変更しない。develop から作業�
 
 check 'git[[:space:]]+push[[:space:]]([^;&|]*)([[:space:]:]|refs/heads/)(main|develop)([[:space:]]|$)' "main / develop への push は禁止。$PROTECT_MSG"
 
+# remote が 1 つもないリポジトリ（GitHub に上げない学習用など）では、main / develop への
+# commit と取り込み（merge / cherry-pick / revert / am / rebase）を許す。push は許さない。
+# git remote が失敗したときと、コマンドが別のリポジトリを指しうる形（--git-dir / --work-tree / GIT_DIR など、
+# bash -c / eval / xargs / find -exec の中の git）では、対象を確かめられないので例外にしない（今までどおり止める）
+OPAQUE_TARGET_RE='--git-dir|--work-tree|GIT_(DIR|WORK_TREE|COMMON_DIR)=|(^|[;&|(`])[[:space:]]*([^;&|]*[[:space:]/])?((ba|z|da|fi)?sh[[:space:]]+([^;&|]*[[:space:]])?-[a-z]*c|xargs)[[:space:]]|(^|[;&|(`])[[:space:]]*eval[[:space:]]|-exec(dir)?[[:space:]]'
+no_remote() { # no_remote <フォルダ>
+  local out
+  if printf '%s' "$flat" | grep -Eq -- "$OPAQUE_TARGET_RE"; then return 1; fi
+  out="$(git -C "$1" remote 2>/dev/null)" || return 1
+  [ -z "$out" ]
+}
+
 branch=""
 if git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
   branch="$(git -C "$cwd" symbolic-ref --short -q HEAD 2>/dev/null || true)"
@@ -193,12 +205,14 @@ if [ "$branch" = "main" ] || [ "$branch" = "develop" ]; then
   if has 'git[[:space:]]+push([[:space:]]|$)'; then
     deny "いま $branch ブランチにいるため push は禁止。$PROTECT_MSG"
   fi
-  if has 'git[[:space:]]+(merge|cherry-pick|revert|am|rebase)([[:space:]]|$)'; then
-    deny "いま $branch ブランチにいるため、merge / cherry-pick / revert / am / rebase は禁止。$PROTECT_MSG"
-  fi
-  # コミットが 1 つもないリポジトリの最初のコミットだけは許可（develop を作るため）
-  if has 'git[[:space:]]+commit([[:space:]]|$)' && git -C "$cwd" rev-parse --verify -q HEAD >/dev/null 2>&1; then
-    deny "いま $branch ブランチにいるため commit は禁止。$PROTECT_MSG"
+  if ! no_remote "$cwd"; then
+    if has 'git[[:space:]]+(merge|cherry-pick|revert|am|rebase)([[:space:]]|$)'; then
+      deny "いま $branch ブランチにいるため、merge / cherry-pick / revert / am / rebase は禁止。$PROTECT_MSG"
+    fi
+    # コミットが 1 つもないリポジトリの最初のコミットだけは許可（develop を作るため）
+    if has 'git[[:space:]]+commit([[:space:]]|$)' && git -C "$cwd" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+      deny "いま $branch ブランチにいるため commit は禁止。$PROTECT_MSG"
+    fi
   fi
 fi
 
@@ -269,6 +283,8 @@ guard_target() {
   if [ "$b" = "main" ] || [ "$b" = "develop" ]; then
     # コミットが 1 つもないリポジトリの最初のコミットだけは許可（上の cwd の判定と同じ）
     if [ "$sub" = commit ] && ! git -C "$d" rev-parse --verify -q HEAD >/dev/null 2>&1; then return 0; fi
+    # remote が 1 つもないリポジトリは許可（同上）
+    if no_remote "$d"; then return 0; fi
     if [ "$sub" = commit ]; then
       deny "$why は $b ブランチのため commit は禁止。$PROTECT_MSG"
     fi

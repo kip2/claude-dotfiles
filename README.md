@@ -40,6 +40,8 @@ git clone https://github.com/kip2/claude-dotfiles.git ~/claude-dotfiles
 - `hooks/guard-bash.sh` は、main / develop での commit・merge・cherry-pick・revert・am・rebase を止める。
   ブランチは、セッションの作業フォルダ（`cwd`）に加えて、コマンドの中の `git -C <パス>` と `cd <パス>` の先でも確かめる。
   先のパスが存在しない・git のリポジトリでない・`~` や `$X` を含んで展開できないときも止める。
+  例外として、remote が 1 つもない（`git remote` が空の）リポジトリでは、これらを許す（GitHub に上げない学習用のリポジトリのため）。
+  push と remote の追加は、このときも止める。`--git-dir` や `bash -c` など、対象のリポジトリを確かめられない形は例外にしない。
   `rebase` は権限ルールの確認（ask）を外しているので、この判定が守りになる。
 - `hooks/automation-repos.txt` は自分のリポジトリ名を前提にしている。使い回すときは書き換えること。
 
