@@ -18,10 +18,10 @@ on:
 permissions:
   contents: read
 
-# 古いコミットの CI は、新しい push で止める。edited の実行は、同じコミットの CI を止めない・止められないよう、1 つずつ別にする
+# 古いコミットの CI は、新しい push で止める。向き先の変更と開き直しの実行は、同じコミットの CI を止めない・止められないよう、1 つずつ別にする
 # （止めた実行が残ると、そのコミットは関門を通れなくなる）
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && format('-{0}', github.run_id) || '' }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event.action == 'edited' || github.event.action == 'reopened') && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

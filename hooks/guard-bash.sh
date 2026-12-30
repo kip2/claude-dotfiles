@@ -29,12 +29,14 @@ cwd="$(jq -r '.cwd // ""' <<<"$input")"
 # ; & | ( ) と改行は区切り（TOKS はその文字、TBAD は S）にする
 #   T_LIVE : シングルクォートの外に $ か ` がある / 引用符が閉じていない / コメント（#）かヒアドキュメント（<<）がある
 #            （引用符の対応を、この簡単な読み方では確かめきれない印）
-#   T_REDIR: リダイレクトがある（T_RSTART に、その単語の位置を空白で区切って入れる）/ T_GLOB: 引用符の外に { } * ? [ ] がある（展開で別の単語になりうる）
+#   T_REDIR: リダイレクトがある/ T_GLOB: 引用符の外に { } * ? [ ] がある（展開で別の単語になりうる）
+#   T_R / T_U / T_B: 引用符の外に、リダイレクト / $ か ` / { がある単語の印（添え字は、その単語の始まりの位置）
+#   $? は数字にしかならないので、変数とみなさない
 tokenize() {
   local LC_ALL=C # 1 バイトずつ見る（区切りはすべて ASCII なので結果は同じ。長いコマンドで文字の位置を数え直す遅さを避ける）
   local s="$1" i=0 c cur="" has=0 bad=0 q="" st=0
   local n=${#s}
-  TOKS=(); TBAD=(); TSTART=(); TEND=(); T_LIVE=0; T_REDIR=0; T_GLOB=0; T_RSTART=" "
+  TOKS=(); TBAD=(); TSTART=(); TEND=(); T_LIVE=0; T_REDIR=0; T_GLOB=0; T_R=(); T_U=(); T_B=()
   while [ "$i" -lt "$n" ]; do
     c="${s:i:1}"
     if [ "$q" = "'" ]; then
@@ -43,7 +45,7 @@ tokenize() {
       case "$c" in
         '"') q="" ;;
         '\') i=$((i + 1)); cur+="${s:i:1}" ;;
-        '$' | '`') bad=1; T_LIVE=1; cur+="$c" ;;
+        '$' | '`') [ "${s:i:2}" = '$?' ] || { bad=1; T_LIVE=1; }; cur+="$c" ;;
         *) cur+="$c" ;;
       esac
     else
@@ -56,7 +58,7 @@ tokenize() {
           cur=""; has=0; bad=0 ;;
         '&') # 2>&1 や &>x の & は、区切りではなくリダイレクトの一部
           if [ "${s:i+1:1}" = '>' ] || { [ "$i" -gt 0 ] && [[ "${s:i-1:1}" == [\<\>] ]]; }; then
-            T_REDIR=1; T_RSTART+="$st "; cur+="$c"; has=1
+            T_REDIR=1; T_R[st]=1; cur+="$c"; has=1
           else
             if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); TSTART+=("$st"); TEND+=("$i"); fi
             cur=""; has=0; bad=0
@@ -66,11 +68,11 @@ tokenize() {
           if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); TSTART+=("$st"); TEND+=("$i"); fi
           cur=""; has=0; bad=0
           TOKS+=("$c"); TBAD+=(S); TSTART+=("$i"); TEND+=("$((i + 1))") ;;
-        '$' | '`') bad=1; T_LIVE=1; cur+="$c"; has=1 ;;
+        '$' | '`') [ "${s:i:2}" = '$?' ] || { bad=1; T_LIVE=1; T_U[st]=1; }; cur+="$c"; has=1 ;;
         '~') [ "$has" = 1 ] || bad=1; cur+="$c"; has=1 ;;
         '#') [ "$has" = 1 ] || T_LIVE=1; cur+="$c"; has=1 ;;
-        '{' | '}' | '*' | '?' | '[' | ']') T_GLOB=1; cur+="$c"; has=1 ;;
-        '<' | '>') T_REDIR=1; T_RSTART+="$st "; [ "${s:i:2}" != '<<' ] || T_LIVE=1; cur+="$c"; has=1 ;;
+        '{' | '}' | '*' | '?' | '[' | ']') T_GLOB=1; [ "$c" != '{' ] || T_B[st]=1; cur+="$c"; has=1 ;;
+        '<' | '>') T_REDIR=1; T_R[st]=1; [ "${s:i:2}" != '<<' ] || T_LIVE=1; cur+="$c"; has=1 ;;
         *) cur+="$c"; has=1 ;;
       esac
     fi
@@ -160,7 +162,7 @@ cmd="${MASKED//\\$'\n'/}" # 行の継続（行末の \ と改行）は、シェ�
 #         cmd は残すので、引用符の中に書いた危険な操作（bash -c "sudo …" など）はこれまでどおり止まる
 strip_git_globals() {
   sed -E -e ':a' \
-    -e 's/(^|[;&|(`[:space:]])git[[:space:]]+(-[Cc][[:space:]]*[^[:space:];&|]+|--(git-dir|work-tree|namespace|config-env)([[:space:]]+|=)[^[:space:];&|]+|--[a-z-]+(=[^[:space:];&|]*)?|-[pP])([[:space:]]|$)/\1git\6/' \
+    -e 's/(^|[;&|(`[:space:]])git[[:space:]]+(-[Cc][[:space:]]*[^[:space:];&|]+|--(git-dir|work-tree|namespace|config-env|attr-source|shallow-file)([[:space:]]+|=)[^[:space:];&|]+|--[a-z-]+(=[^[:space:];&|]*)?|-[pP])([[:space:]]|$)/\1git\6/' \
     -e 'ta'
 }
 strip_cmd_paths() { sed -E 's#(^|[;&|(`[:space:]])[^[:space:];&|(`]*/(gh|git)([[:space:];&|)`]|$)#\1\2\3#g'; }
@@ -246,7 +248,7 @@ check 'git[[:space:]]+clean([[:space:]]|$)' 'git clean は禁止'
 check 'git[[:space:]]+branch[[:space:]]([^;&|]*[[:space:]])?(-[a-zA-Z]*D[a-zA-Z]*([[:space:]]|$)|--delete[[:space:]]+([^;&|]*[[:space:]])?(--force|-f)([[:space:]]|$)|(--force|-f)[[:space:]]+([^;&|]*[[:space:]])?(--delete|-d)([[:space:]]|$))' 'git branch -D（強制削除）は禁止'
 check 'git[[:space:]]+checkout[[:space:]]+(--[[:space:]]+)?\.(/)?([[:space:]]|$)' 'git checkout .（作業中の変更をすべて捨てる）は禁止'
 check 'git[[:space:]]+checkout[[:space:]]([^;&|]*[[:space:]])?(-f|--force)([[:space:]]|$)' 'git checkout -f（作業中の変更を捨てる）は禁止'
-check 'git[[:space:]][^;&|]*--no-verify' '--no-verify（git のフックを飛ばす）は禁止'
+check 'git[[:space:]][^;&|]*--no-veri' '--no-verify（git のフックを飛ばす）は禁止'
 check 'git[[:space:]]+commit[[:space:]]([^;&|]*[[:space:]])?-n([[:space:]]|$)' 'git commit -n（git のフックを飛ばす）は禁止'
 
 # git restore .（--staged だけなら取り消しではないので許可）
@@ -264,12 +266,18 @@ if printf '%s' "$flat" | grep -Eqi -- 'core\.hookspath'; then
   fi
 fi
 
+# 「git push」と書かずに push するコマンド。行き先を確かめられないので使わせない
+check '(^|[;&|(`[:space:]/])git-(push|send-pack|http-push)([[:space:]]|$)' 'git-push などを直接動かす push は禁止。git push を使うこと'
+check 'git[[:space:]]+(send-pack|http-push|for-each-repo)([^[:alnum:]_-]|$)' 'git send-pack / http-push / for-each-repo は禁止。git push を使うこと'
+check 'git[[:space:]]+subtree[[:space:]]+([^;&|]*[[:space:]])?push([[:space:]]|$)' 'git subtree push は禁止（行き先のブランチを確かめられないため）'
+
 # ---- GitHub ----
 # gh pr merge は、下の batch_merge_gate（向き先が batch/ の PR）か merge_gate（自動化の対象のリポジトリの develop 向け）で判断する。どちらにも当たらなければ止める
 check '(^|[;&|(`[:space:]])gh[[:space:]]+repo[[:space:]]+(delete|edit)' 'リポジトリの削除・設定変更（公開範囲など）は禁止'
 check '(^|[;&|(`[:space:]])gh[[:space:]]+api[[:space:]][^;&|]*(rulesets|protection)' 'ブランチ保護の設定変更はユーザーが行う'
+check '(^|[;&|(`[:space:]])gh[[:space:]]+repo[[:space:]]+sync([^[:alnum:]_-]|$)' 'gh repo sync は禁止（リモートのブランチを直接書き換えるため）'
 check '(^|[;&|(`[:space:]])gh[[:space:]]+ruleset([[:space:]]|$)' 'ブランチ保護（ruleset）の操作はユーザーが行う'
-check '(^|[;&|(`[:space:]])gh[[:space:]]+auth[[:space:]]+(token|login|logout|refresh|switch|setup-git)([^[:alnum:]_-]|$)' 'gh のログイン情報の表示・変更は禁止'
+check '(^|[;&|(`[:space:]])gh[[:space:]]+auth[[:space:]]+(token|git-credential|login|logout|refresh|switch|setup-git)([^[:alnum:]_-]|$)' 'gh のログイン情報の表示・変更は禁止'
 check '(^|[;&|(`[:space:]])gh[[:space:]]+auth[[:space:]]+status([[:space:]][^;&|]*)?[[:space:]](--show-token|-[a-zA-Z]*t[a-zA-Z]*)([^[:alnum:]_-]|$)' 'gh のトークンの表示（gh auth status --show-token）は禁止'
 check 'git[[:space:]]+credential([^[:alnum:]_]|$)' 'git の認証情報の読み出し（git credential）は禁止'
 check '(^|[;&|(`[:space:]])gh[[:space:]]+alias[[:space:]]+(set|import)([^[:alnum:]_-]|$)' 'gh の別名の登録は禁止（別名で安全ルールを逃れられるため）'
@@ -280,7 +288,7 @@ check '(^|[;&|(`[:space:]])gh[[:space:]]+workflow[[:space:]]+(run|enable|disable
 check '(^|[;&|(`[:space:]])gh[[:space:]]+repo[[:space:]]+set-default' 'gh の既定のリポジトリの変更は禁止'
 # gh -R owner/repo のような前置きのオプションがあっても止める。本文の中の「delete-last」（-- なし）には当たらない
 check '(^|[;&|(`[:space:]])gh[[:space:]]+([^;&|]*[[:space:]])?(issue|pr)[[:space:]]+comment([[:space:]][^;&|]*)?[[:space:]]--delete-last([^[:alnum:]_-]|$)' 'コメントの削除（gh issue / pr comment --delete-last）は禁止（消したコメントは戻せないため）'
-check 'git[[:space:]]+remote[[:space:]]+(add|set-url|rename)([[:space:]]|$)' 'push 先（リモート）の追加・変更はユーザーが行う'
+check 'git[[:space:]]+remote[[:space:]]+(-[^[:space:]]+[[:space:]]+)*(add|set-url|rename)([[:space:]]|$)' 'push 先（リモート）の追加・変更はユーザーが行う'
 check 'git[[:space:]]+config[[:space:]][^;&|]*(credential|[Ii]nstead[Oo]f|remote\.[^[:space:]]+\.(push)?url)' 'git の認証情報・push 先の URL の設定は禁止'
 # git -c / --config-env で渡す設定は、正規化で消える前の flat で調べる
 if printf '%s' "$flat" | grep -Eqi -- 'git[[:space:]]+([^;&|]*[[:space:]])?(-c|--config-env)([[:space:]]+|=)?[^[:space:];&|]*(credential|insteadof|\.(push)?url=)'; then
@@ -298,13 +306,15 @@ check '(^|[;&|(`[:space:]])gh[[:space:]]+([^;&|]*[[:space:]])?pr[[:space:]]+clos
 # gh api の書き込み（GET / HEAD 以外）。-f / -F / --input で値を渡すと、gh は自動で POST にする。
 # 1 つずつ、gh と同じ読み方（-iXPUT のような短いオプションのまとめ書き・api の前に置いたオプションも）で調べ、
 # 読み取りだと言い切れなければ止める
-API_WHY=""
-gh_api_check() { # gh_api_check <変数で始まる単語も止めるなら 1> <gh の後ろの単語...> ： 書き込みでありうるなら、理由を API_WHY に入れる
+# 知らないオプションは、gh 自身がエラーにして何も送らないので、見逃してよい
+API_WHY=""; API_U=0; GH_MERGE=0
+gh_api_check() { # gh_api_check <引用符を考えて分けた単語なら 1> <gh の後ろの単語...> ： 書き込みでありうるなら、理由を API_WHY に入れる
   local strict="$1" i j c v prev=0 at=-1 fields=0 method=0; shift
   local -a w=("$@") o=()
   # サブコマンドが api か。前に置いたオプションの値かもしれない単語は、読み飛ばして探す
   for ((i = 0; i < ${#w[@]}; i++)); do
     case "${w[i]}" in
+      '') ;; # gh は空の単語を読み飛ばす
       api) at=$i; break ;;
       -*) prev=1 ;;
       *) [ "$prev" = 1 ] || return 0; prev=0 ;;
@@ -322,7 +332,7 @@ gh_api_check() { # gh_api_check <変数で始まる単語も止めるなら 1> <
       --field | --raw-field | --input) fields=1; i=$((i + 1)) ;;
       --field=* | --raw-field=* | --input=*) fields=1 ;;
       --header | --jq | --template | --preview | --cache | --hostname) i=$((i + 1)) ;;
-      --*) ;;
+      --*) case "${v%%=*}" in *['{$`']*) [ "$strict" = 0 ] || API_WHY="展開で変わるオプション（$v）" ;; esac ;;
       -?*)
         for ((j = 1; j < ${#v}; j++)); do
           c="${v:j:1}"
@@ -333,25 +343,77 @@ gh_api_check() { # gh_api_check <変数で始まる単語も止めるなら 1> <
               if [ "${#c}" = 1 ]; then i=$((i + 1)); c="$c${o[i]:-}"; fi
               case "$c" in X*) c="${c#X}"; api_method "${c#=}" ;; [fF]*) fields=1 ;; esac
               break ;;
-            *) API_WHY="読めないオプション（$v）"; break ;;
+            '{' | '$' | '`') [ "$strict" = 0 ] || API_WHY="展開で変わるオプション（$v）"; break ;;
+            *) break ;;
           esac
         done ;;
       '$'* | '`'* | '{'*) [ "$strict" = 0 ] || API_WHY="オプションに化けうる単語（$v）" ;;
     esac
   done
+  # 引用符の外の変数は、空白で分かれて別のオプションになりうる
+  if [ "$strict" = 1 ] && [ "$API_U" = 1 ]; then API_WHY='引用符で囲んでいない変数がある'; fi
   case "${o[*],,}" in *method-override*) API_WHY="メソッドを置き換えるヘッダー" ;; esac
   if [ "$method" = 0 ] && [ "$fields" = 1 ]; then API_WHY="-f / -F / --input で値を渡すと POST になる"; fi
 }
-api_deny() { [ -z "$API_WHY" ] || deny "gh api の書き込み（GET 以外）は禁止（$API_WHY）。読み取りだと分かる形（-X GET と、変数で始まらないパス）で書くこと"; }
-# ここでは、bash -c や $(…) の中のものも含めて、文字の上で探す（引用符を考えた読み方は check_segment で行う）
-while IFS= read -r line; do
-  case "$line" in *gh*api*) ;; *) continue ;; esac
-  IFS=$' \t' read -r -a aw <<<"$line"
-  for i in "${!aw[@]}"; do
-    [ "${aw[i]}" != gh ] || gh_api_check 0 "${aw[@]:i + 1}"
+api_deny() { [ -z "$API_WHY" ] || deny "gh api の書き込み（GET 以外）は禁止（$API_WHY）。読み取りだと分かる形で書くこと（パスは変数で始めず、変数を使うなら \"repos/\$R/pulls\" のように全体を引用符で囲む）"; }
+# gh の途中にオプションを挟んだ pr merge か（gh pr --squash=true merge 7 など）。
+# オプションの次の単語は、その値かもしれないし、サブコマンドかもしれないので、両方の読み方で追う
+gh_is_merge() { # gh_is_merge <gh の後ろの単語...>
+  local x prev=0 a=1 b=0 na nb # a: pr を探している読み方 / b: pr まで読んで merge を探している読み方
+  for x in "$@"; do
+    case "$x" in '') continue ;; -*) prev=1; continue ;; esac
+    na=0; nb=0
+    if [ "$prev" = 1 ]; then na=$a; nb=$b; fi
+    if [ "$b" = 1 ] && [ "$x" = merge ]; then return 0; fi
+    if [ "$a" = 1 ] && [ "$x" = pr ]; then nb=1; fi
+    a=$na; b=$nb; prev=0
+    [ "$a$b" != 00 ] || return 1
   done
-done < <(printf '%s\n' "$cmd" | tr ';&|()`' '\n\n\n   ')
-api_deny
+  return 1
+}
+# コマンドを引用符を考えて単語に分け、どこにある gh も（timeout 9 gh …、bash -c "gh …"、"$(gh …)" の中も）調べる
+gh_scan() { # gh_scan <コマンド> <深さ>
+  local depth="$2" idx i j x; local -a t b st u=() seg=() su=() rest nested=()
+  tokenize "$1"
+  t=("${TOKS[@]}" ';'); b=("${TBAD[@]}" S); st=("${TSTART[@]}" 0)
+  for idx in "${!TOKS[@]}"; do u+=("${T_U[TSTART[idx]]:-0}"); done
+  u+=(0)
+  for idx in "${!t[@]}"; do
+    if [ "${b[idx]}" != S ]; then
+      seg+=("${t[idx]}"); su+=("${u[idx]}")
+      case "${t[idx]}" in
+        *gh*[[:space:]\(]*api* | *gh*[[:space:]\(]*merge*) [ "$depth" -ge 3 ] || nested+=("${t[idx]}") ;;
+      esac
+      continue
+    fi
+    for i in "${!seg[@]}"; do
+      x="${seg[i]##*[/\`]}"
+      [ "$x" = gh ] || continue
+      API_U=0
+      for ((j = i + 1; j < ${#seg[@]}; j++)); do [ "${su[j]}" = 0 ] || API_U=1; done
+      rest=("${seg[@]:i + 1}"); rest=("${rest[@]%\`}")
+      gh_api_check 1 "${rest[@]}"
+      if gh_is_merge "${rest[@]}"; then GH_MERGE=1; fi
+    done
+    seg=(); su=()
+  done
+  for x in "${nested[@]}"; do gh_scan "$x" $((depth + 1)); done
+}
+case "$flat" in
+  *gh*api* | *gh*merge*)
+    gh_scan "$MASKED" 0
+    # 引用符の対応を読み違えたとき（ヒアドキュメントの中の ' など）のために、引用符を消した文字の上でも探す
+    while IFS= read -r line; do
+      case "$line" in *gh*api* | *gh*merge*) ;; *) continue ;; esac
+      IFS=$' \t' read -r -a aw <<<"$line"
+      for i in "${!aw[@]}"; do
+        [ "${aw[i]}" = gh ] || continue
+        gh_api_check 0 "${aw[@]:i + 1}"
+        if gh_is_merge "${aw[@]:i + 1}"; then GH_MERGE=1; fi
+      done
+    done < <(printf '%s\n' "$cmd" | tr ';&|()`' '\n\n\n   ')
+    api_deny ;;
+esac
 
 # ---- 秘密情報 ----
 check '(cat|less|more|head|tail|bat|grep|cp|scp|curl|source|base64|xxd)[[:space:]].*\.env([[:space:]]|$|\.[a-z]+)' '.env の読み取り・送信は禁止'
@@ -439,51 +501,63 @@ PU_DIR=(); PU_BAD=(); PU_EXACT=(); PU_ODD=(); PU_ARGS=()
 CM_DIR=(); CM_ARGS=(); CM_ODD=(); CM_EXACT=() # git commit（レビュー役の確認に使う）
 GH_SUB=(); GH_DIR=(); GH_EXACT=()
 # push と一緒に流すコマンド。このフックは、コマンドが動く前のブランチと設定で push の行き先を決めるので、
-# 先に変えられると見誤る。変えない・外へ何もしないと分かっているもの（下の一覧）のほかは、push と一緒に流させない
+# 先に変えられると見誤る。変えない・外へ何もしないと分かっているもの（下の一覧）のほかは、push の前に流させない
 #   MIX_DENY: ブランチか push 先の設定を変えうる git（止める。分けて流せば済む） / MIX_ASK: 何をするか言い切れないもの（確認を出す）
-MIX_DENY=""; MIX_ASK=""; GH_MERGE=0
+#   LATE_*  : 最後の push より後ろにあるもの。&& か ; だけでつながっていれば行き先に響かないので、数えない
+#   MIX_CONC: 順番に動くとは限らない形（| と &、かっこ、繰り返し）がある
+MIX_DENY=""; MIX_ASK=""; LATE_DENY=""; LATE_ASK=""; MIX_CONC=0
 git_keeps_branch() { # git_keeps_branch <サブコマンド> <引数...>
-  local sub="$1" a; shift
+  local sub="$1" a list=0 pos=0; shift
   case "$sub" in
-    add | commit | status | diff | log | show | fetch | pull | merge | rev-parse | ls-files | ls-remote | merge-base | describe | rm | mv | restore | reset | tag)
-      # ファイルへ書く・別のプログラムを動かす・upstream を変えるオプション（省略形も）と、ブレースの展開
-      for a in "$@"; do case "$a" in --ou* | --se* | --up* | --ex* | *'{'*,*) return 1 ;; esac; done ;;
-    branch) for a in "$@"; do case "$a" in --show-current | --list | -v | -vv | -a | -r) ;; *) return 1 ;; esac; done ;;
-    remote) case "${1:-}" in '' | -v | get-url) ;; *) return 1 ;; esac ;;
-    config) case "${1:-}" in --get | --get-all | --get-regexp | --list | -l) ;; *) return 1 ;; esac ;;
+    add | commit | status | diff | log | show | fetch | pull | merge | rev-parse | rev-list | show-ref | cat-file | blame | shortlog \
+      | ls-files | ls-remote | merge-base | describe | rm | mv | restore | reset | tag)
+      # ファイルへ書く・別のプログラムを動かす・upstream を変えるオプション（省略形も）
+      for a in "$@"; do
+        case "$sub:$a" in
+          *:--output-indicator-* | *:--exit-code | *:--unshallow | *:--update-*) ;;
+          *:--ou* | fetch:--u* | pull:--u* | ls-remote:--u* | ls-remote:--e* | fetch:--se* | pull:--se*) return 1 ;;
+        esac
+      done ;;
+    branch) # 一覧を出す形だけ。名前は、一覧の絞り込みに使うときだけ
+      for a in "$@"; do
+        case "$a" in
+          --list | --contains | --contains=* | --no-contains | --merged | --merged=* | --no-merged) list=1 ;;
+          --show-current | -v | -vv | -a | -r | --all | --remotes | --format=* | --sort=*) ;;
+          -*) return 1 ;;
+          *) pos=1 ;;
+        esac
+      done
+      [ "$pos" = 0 ] || [ "$list" = 1 ] || return 1 ;;
+    remote)
+      while [ $# -gt 0 ]; do case "$1" in -v | --verbose) shift ;; *) break ;; esac; done
+      case "${1:-}" in '' | get-url | show) ;; *) return 1 ;; esac ;;
+    config) case "${1:-}" in --get | --get-all | --get-regexp | --list | -l | get | list) ;; -* | '') return 1 ;; *) [ $# -eq 1 ] || return 1 ;; esac ;;
+    worktree) [ "${1:-}" = list ] || return 1 ;;
+    stash) case "${1:-}" in list | show) ;; *) return 1 ;; esac ;;
+    symbolic-ref) for a in "$@"; do case "$a" in --short | -q | --quiet) ;; -*) return 1 ;; *) pos=$((pos + 1)) ;; esac; done; [ "$pos" -le 1 ] || return 1 ;;
     *) return 1 ;;
   esac
 }
 mix_segment() { # mix_segment <単語...> ： git のほかのコマンド
   case "$1" in
-    cd | pushd | popd | echo | printf | true | false | : | pwd | ls | cat | head | tail | wc | grep | date | sleep | test | '[' | fi | done) ;;
+    printf | test | '[') case " ${*:2} " in *' -v'*) LATE_ASK="$1 -v" ;; esac ;; # -v は、変数を書き換える・添字の中のコマンドを動かす
+    cd | pushd | popd | echo | true | false | : | pwd | ls | cat | head | tail | wc | grep | date | sleep | fi | done) ;;
     gh)
       [[ "${2:-} ${3:-}" =~ ^(pr (create|view|list|status|checks|diff|comment|edit|ready|merge)|run (view|list|watch)|issue (view|list|create|comment)|api .*)$ ]] \
-        || MIX_ASK="$1 ${2:-} ${3:-}" ;;
-    *) MIX_ASK="$1" ;;
+        || LATE_ASK="$1 ${2:-} ${3:-}" ;;
+    *) LATE_ASK="$1" ;;
   esac
-}
-# gh の途中にオプションを挟んだ pr merge か（gh pr --squash=true merge 7 など）
-gh_is_merge() { # gh_is_merge <gh の後ろの単語...>
-  local x prev=0 want=pr
-  for x in "$@"; do
-    case "$x" in
-      "$want") [ "$want" = pr ] || return 0; want=merge; prev=0 ;;
-      -*) prev=1 ;;
-      *) [ "$prev" = 1 ] || return 1; prev=0 ;;
-    esac
-  done
-  return 1
 }
 seg_exact() { [ "$CD_COUNT" -eq 0 ] || { [ "$CD_COUNT" -eq 1 ] && [ "$CD_FIRST" = 1 ] && [ "$SEP_LOOSE" = 0 ]; }; }
 check_segment() {
   SEG_NO=$((SEG_NO + 1))
-  local -a w=("${SEG_W[@]}") f=("${SEG_F[@]}") r=("${SEG_R[@]}")
-  local n=${#w[@]} k=0 base d u moved sub odd=0 exact args x
+  local -a w=("${SEG_W[@]}") f=("${SEG_F[@]}") r=("${SEG_R[@]}") br=("${SEG_B[@]}")
+  local n=${#w[@]} k=0 base d u moved sub odd=0 exact args x i
   # 前に付く VAR=x や command / env などは読み飛ばす
   while [ "$k" -lt "$n" ]; do
     case "${w[k]}" in
-      command | builtin | env | exec | nice | nohup | time | '{' | '}' | '!' | then | do | else | if | while | until) k=$((k + 1)) ;;
+      do | while | until) MIX_CONC=1; k=$((k + 1)) ;;
+      command | builtin | env | exec | nice | nohup | time | '{' | '}' | '!' | then | else | if) k=$((k + 1)) ;;
       *) if [[ "${w[k]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then k=$((k + 1)); else break; fi ;;
     esac
   done
@@ -494,8 +568,8 @@ check_segment() {
     [ "${r[x]}" = 1 ] || continue
     case "${w[x]}" in
       '2>&1' | '>&2' | '1>&2' | '>/dev/null' | '2>/dev/null' | '&>/dev/null') ;;
-      '>' | '2>' | '&>') [ "${w[x + 1]:-}" = /dev/null ] || MIX_ASK="${w[x]} ${w[x + 1]:-}" ;;
-      *) MIX_ASK="${w[x]}" ;;
+      '>' | '2>' | '&>') [ "${w[x + 1]:-}" = /dev/null ] || LATE_ASK="${w[x]} ${w[x + 1]:-}" ;;
+      *) LATE_ASK="${w[x]}" ;;
     esac
   done
   case "$base" in
@@ -532,7 +606,7 @@ check_segment() {
               case "$shown" in /*) u=0; exact=1 ;; esac
               d="$(resolve_dir "$d" "$shown")"
             fi ;;
-          -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix) k=$((k + 1)); odd=1 ;;
+          -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix | --attr-source | --shallow-file) k=$((k + 1)); odd=1 ;;
           --no-pager | -P | -p | --paginate) ;;
           -*) odd=1 ;;
           *) sub="${w[k]%%[<>]*}"; break ;; # push>x のように、くっついたリダイレクトを除く
@@ -542,11 +616,15 @@ check_segment() {
       if [ "$moved" = 1 ] && [[ "$sub" =~ $TARGET_SUB_RE ]]; then
         guard_target "$d" "$u" "$sub" "$shown"
       fi
+      case "$sub" in *['$`{']*) deny "git のサブコマンドが変数や { } で書かれていて（$sub）、何をするか確かめられない。そのまま書くこと" ;; esac
       if [ "$sub" != push ]; then
-        if [ "$odd" = 1 ]; then MIX_ASK="git $sub（設定などの指定付き）"
-        elif ! git_keeps_branch "$sub" "${w[@]:k + 1}"; then MIX_DENY="git $sub"; fi
+        x=0; for ((i = k + 1; i < n; i++)); do if [ "${br[i]}" = 1 ]; then x=1; fi; done
+        if [ "$odd" = 1 ]; then LATE_ASK="git $sub（設定などの指定付き）"
+        elif [ "$x" = 1 ] || ! git_keeps_branch "$sub" "${w[@]:k + 1}"; then LATE_DENY="git $sub"; fi
       fi
       if [ "$sub" = push ]; then
+        # ここまでに流したものは、この push に響く
+        MIX_DENY="${MIX_DENY:-$LATE_DENY}"; MIX_ASK="${MIX_ASK:-$LATE_ASK}"; LATE_DENY=""; LATE_ASK=""
         args=""
         for ((k = k + 1; k < n; k++)); do
           [ "${f[k]}" != 1 ] || odd=1
@@ -560,8 +638,8 @@ check_segment() {
       fi
       ;;
     gh)
-      gh_api_check 1 "${w[@]:k + 1}"; api_deny
-      if gh_is_merge "${w[@]:k + 1}"; then GH_MERGE=1; fi
+      x="${w[k + 1]:-}"; [ "$x" != pr ] || x="${w[k + 2]:-}"
+      case "$x" in *['$`{']*) deny "gh のサブコマンドが変数や { } で書かれていて（$x）、何をするか確かめられない。そのまま書くこと" ;; esac
       if [ "${w[k + 1]:-}" = pr ]; then
         if seg_exact && [ "$TGT_BAD" = 0 ]; then exact=1; else exact=0; fi
         GH_SUB+=("${w[k + 2]:-}"); GH_DIR+=("$TGT_DIR"); GH_EXACT+=("$exact")
@@ -574,23 +652,27 @@ check_segment() {
 # git を含むコマンドはすべて単語に分けて調べる
 if printf '%s' "$flat" | grep -Eq '(^|[^[:alnum:]_.-])(git|gh)([^[:alnum:]_.-]|$)'; then
   tokenize "$raw_cmd"
-  SEG_W=(); SEG_F=(); SEG_R=(); TGT_SHOWN=""
+  SEG_W=(); SEG_F=(); SEG_R=(); SEG_B=(); TGT_SHOWN=""
   for idx in "${!TOKS[@]}"; do
     if [ "${TBAD[idx]}" = S ]; then
       [ "${#SEG_W[@]}" -eq 0 ] || check_segment
-      SEG_W=(); SEG_F=(); SEG_R=()
+      SEG_W=(); SEG_F=(); SEG_R=(); SEG_B=()
       # && だけは「前が成功したら」。ほかの区切り（; | & || 改行 かっこ）は、cd が失敗しても・別のシェルでも、後ろが動く
       if ! { [ "${TOKS[idx]}" = '&' ] \
         && { { [ "${TOKS[idx + 1]:-}" = '&' ] && [ "${TSTART[idx + 1]:-}" = "${TEND[idx]}" ]; } \
           || { [ "$idx" -gt 0 ] && [ "${TOKS[idx - 1]}" = '&' ] && [ "${TBAD[idx - 1]}" = S ] && [ "${TEND[idx - 1]}" = "${TSTART[idx]}" ]; }; }; }; then
         SEP_LOOSE=1
+        case "${TOKS[idx]}" in ';' | $'\n') ;; *) MIX_CONC=1 ;; esac
       fi
     else
       SEG_W+=("${TOKS[idx]}"); SEG_F+=("${TBAD[idx]}")
-      case "$T_RSTART" in *" ${TSTART[idx]} "*) SEG_R+=(1) ;; *) SEG_R+=(0) ;; esac
+      SEG_R+=("${T_R[TSTART[idx]]:-0}")
+      # 展開で単語が増えるブレース（{a,b} と {1..3}）か。HEAD@{1} などは含めない
+      if [ "${T_B[TSTART[idx]]:-0}" = 1 ] && [[ "${TOKS[idx]}" =~ \{.*(,|\.\.) ]]; then SEG_B+=(1); else SEG_B+=(0); fi
     fi
   done
   [ "${#SEG_W[@]}" -eq 0 ] || check_segment
+  if [ "$MIX_CONC" = 1 ] || [ "${#PU_DIR[@]}" -eq 0 ]; then MIX_DENY="${MIX_DENY:-$LATE_DENY}"; MIX_ASK="${MIX_ASK:-$LATE_ASK}"; fi
   if [ "$T_LIVE" = 1 ] && [ "$SEG_NO" -gt 1 ]; then MIX_ASK='変数・$(…)・ヒアドキュメント・コメント'; fi
 fi
 
@@ -1189,6 +1271,18 @@ review_check() { # review_check <役> <フォルダ> <対象...> ： 見終わ�
   out="$(timeout 10 bash "$REVIEW_BOTS" check "$bot" -C "$d" "$@" 2>&1)" || rc=$?
   [ "$rc" = 0 ] || deny "${out:-レビュー役の記録を確かめられない（終了コード $rc）}。review-bots スキルの手順で、足りない分だけレビューしてから、もう一度流すこと"
 }
+# : のない名前が、main / develop を指す別名（symbolic-ref）なら、git は指している先へ送る。git が名前を探す場所を全部見る
+push_alias() { # push_alias <フォルダ> <ref...> ： main / develop への別名なら止める。ほかの別名なら odd にする（judge_push の変数）
+  local dir="$1" r x; shift
+  for r in "$@"; do
+    x="$(git -C "$dir" symbolic-ref -q "$r" 2>/dev/null)" || continue
+    case "$x" in
+      '') ;;
+      refs/heads/main | refs/heads/develop) deny "$r は ${x#refs/heads/} を指す別名なので、push は禁止。$PROTECT_MSG" ;;
+      *) odd=1 ;;
+    esac
+  done
+}
 PUSH_NOW_MSG='確認なしで通すのは、main / develop のほかのブランチかタグを、名前を書いて（または今の作業ブランチのまま）ふつうに push する形だけ。push 先とブランチが正しいかを確かめてから許可すること'
 judge_push() {
   local d="$1" odd="$2" remote="" pd br repo auto=0 tags=0 tagword=0 w i dst def x; local -a refs=()
@@ -1219,6 +1313,9 @@ judge_push() {
   def="$(git -C "$d" symbolic-ref --short -q "refs/remotes/${remote:-origin}/HEAD" 2>/dev/null || true)"; def="${def#*/}"
   pd="$(git -C "$d" config --get push.default 2>/dev/null || true)"
   case "$pd" in '' | simple | current | upstream | tracking | nothing) ;; *) odd=1 ;; esac
+  # 相手のリポジトリを変える設定（pushRemote・pushDefault）と、2 つ以上ある push 先は、$repo を決めるときに見ていない
+  if [ -z "$remote" ] && { [ -n "$(git -C "$d" config --get "branch.$br.pushRemote" 2>/dev/null)" ] || [ -n "$(git -C "$d" config --get remote.pushDefault 2>/dev/null)" ]; }; then odd=1; fi
+  [ "$(git -C "$d" remote get-url --push --all "${remote:-origin}" 2>/dev/null | wc -l)" -le 1 ] || odd=1
   # 決まった文字だけの名前のほかは、展開や git の特別な書き方で別の意味になりうるので、確認に回す
   [ -z "$remote" ] || [[ "$remote" =~ ^[A-Za-z0-9._/:@-]+$ ]] || odd=1
   for w in "${refs[@]}"; do
@@ -1226,6 +1323,7 @@ judge_push() {
       tagword=0
       case "$w" in *[:+]*) deny "git push の tag の後ろに書けるのは、タグの名前だけ（$w は宛先や強制の指定になる）。$PROTECT_MSG" ;; esac
       [[ "$w" =~ ^[A-Za-z0-9._/@-]+$ ]] || odd=1
+      push_alias "$d" "refs/tags/$w"
       continue
     fi
     case "$w" in
@@ -1235,6 +1333,7 @@ judge_push() {
     esac
     if ! [[ "$w" =~ ^[A-Za-z0-9._/@-]+(:[A-Za-z0-9._/@-]+)?$ ]] || [[ "$w" == *..* ]]; then odd=1; continue; fi
     dst="${w##*:}"
+    case "$w" in *:* | HEAD | @) ;; *) push_alias "$d" "$w" "refs/$w" "refs/tags/$w" "refs/heads/$w" "refs/remotes/$w" ;; esac
     if [ "$dst" = HEAD ] || [ "$dst" = @ ]; then
       case "$w" in *:*) odd=1 ;; esac # 「:HEAD」は、今のブランチではなく HEAD という名前へ行く
       dst="$br"; [ -n "$br" ] || odd=1
@@ -1247,10 +1346,7 @@ judge_push() {
     esac
     case "$w" in
       *:*) ;;
-      *) # ほかのブランチを指す別名（symbolic-ref）なら、指している先へ行く
-        x="$(git -C "$d" symbolic-ref -q "refs/heads/$dst" 2>/dev/null || true)"
-        if [ -n "$x" ]; then odd=1; dst="${x#refs/heads/}"; fi
-        # push.default が upstream なら、: のない名前も、設定された upstream の名前へ行く
+      *) # push.default が upstream なら、: のない名前も、設定された upstream の名前へ行く
         case "$pd" in upstream | tracking)
           x="$(git -C "$d" config --get "branch.$dst.merge" 2>/dev/null || true)"; x="${x#refs/heads/}"
           if [ -n "$x" ] && [ "$x" != "$dst" ]; then odd=1; dst="$x"; fi ;;
@@ -1306,7 +1402,7 @@ gh_get() { timeout 8 gh api "$@" 2>/dev/null; } # GitHub への問い合わせ�
 
 # package.json の scripts（キーを並べ替えた JSON）。ref はコミットかブランチ
 pkg_scripts() { # pkg_scripts <owner/repo> <ref> <パス>
-  gh_get "repos/$1/contents/$3?ref=$2" | jq -r '.content' | base64 -d | jq -cS '.scripts // {}'
+  gh_get "repos/$1/contents/$3?ref=$2" | jq -r 'if .encoding == "base64" and .content != "" then .content else error("content") end' | base64 -d | jq -cS '.scripts // {}'
 }
 
 # gh pr merge：マージの関門。自動化の対象で、次をすべて満たすときだけ通す。1 つでも満たさない・確かめられないときは止める
@@ -1336,7 +1432,7 @@ merge_gate() {
   reason="$(jq -r --arg repo "$repo" --arg sha "$sha" '
     if .state != "open" then "PR が開いていない"
     elif .draft then "PR が下書き"
-    elif any(.labels[]?; .name == "hold") then "hold のラベルが付いている（ユーザーが止めている）"
+    elif any(.labels[]?; (.name // "" | ascii_downcase) == "hold") then "hold のラベルが付いている（ユーザーが止めている）"
     elif (.base.ref | type) != "string" or (.base.ref | test("^[A-Za-z0-9._/-]+$") | not) then "向き先が読めない"
     elif .base.ref != "develop" and .base.ref != .base.repo.default_branch then "向き先が develop でも、既定のブランチでもない（\(.base.ref)）"
     elif ((.head.repo.full_name // "") | ascii_downcase) != ($repo | ascii_downcase) then "ほかのリポジトリ（フォーク）からの PR"
@@ -1363,7 +1459,11 @@ merge_gate() {
   # CI は、いまの向き先で流したものだけを数える。pull_request の CI は「向き先と合わせた中身」で流れるので、
   # 向き先を変える前の成功や、同じコミットから別の向き先へ出した PR の成功は、いまの向き先のテストを通った印にならない
   events="$(gh_get "repos/$repo/issues/$n/events?per_page=100" --paginate)" || deny "PR #$n の向き先の変更の記録を GitHub から読めないため止めた"
-  changed="$(jq -rs 'if length == 0 then error("empty") else [add[] | select(.event == "base_ref_changed" or .event == "automatic_base_change_succeeded") | .created_at | if type == "string" then . else error("date") end] | max // "" end' <<<"$events" 2>/dev/null)" \
+  # 向き先が強制 push されたときも、前の CI は、もうない中身と合わせて流れたものなので数えない
+  changed="$(jq -rs 'if length == 0 or any(.[]; type != "array") then error("shape") else
+    [add[] | if type != "object" then error("shape") else . end
+      | select(.event | IN("base_ref_changed", "automatic_base_change_succeeded", "base_ref_force_pushed")) | .created_at
+      | if (type == "string") and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$") then . else error("date") end] | max // "" end' <<<"$events" 2>/dev/null)" \
     || deny "PR #$n の向き先の変更の記録が読めないため止めた"
   siblings="$(gh_get "repos/$repo/pulls?state=all&head=${repo%%/*}:$hb&per_page=100" --paginate)" || deny "PR #$n と同じブランチの PR を GitHub から読めないため止めた"
   reason="$(jq -rs --argjson n "$n" --arg sha "$sha" '(add // []) as $p
@@ -1371,8 +1471,10 @@ merge_gate() {
       else [$p[] | select(.number != $n and .head.sha == $sha) | "#\(.number)"] | join(" ") end' <<<"$siblings" 2>/dev/null)" || deny "PR #$n と同じブランチの PR が読めないため止めた"
   [ -z "$reason" ] || deny "PR #$n はマージできない：同じコミットの PR がほかにもあり（$reason）、CI がどちらの向き先のものか見分けられない。コミットを足して push し、CI を流し直すこと"
   # push の CI は、向き先と関係なく、そのコミットの中身だけで流れるので、いつのものでもよい
-  counted="$(jq -c --arg hb "$hb" --arg changed "$changed" '[.workflow_runs[] | select(.conclusion == "success")
-    | select(.event == "push" or (.event == "pull_request" and .head_branch == $hb and ((.created_at // "") | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$")) and .created_at > $changed))]' <<<"$runs" 2>/dev/null)" \
+  # フォークの PR は、ブランチの名前が同じでも別のもの（head_repository で見分ける）
+  counted="$(jq -c --arg hb "$hb" --arg repo "$repo" --arg changed "$changed" '[.workflow_runs[] | select(.conclusion == "success")
+    | select(.event == "push" or (.event == "pull_request" and .head_branch == $hb
+      and ((.head_repository.full_name // "") | ascii_downcase) == ($repo | ascii_downcase) and ((.created_at // "") | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$")) and .created_at > $changed))]' <<<"$runs" 2>/dev/null)" \
     || deny "PR #$n の CI の結果が読めないため止めた"
   [ "$counted" != '[]' ] || deny "PR #$n はマージできない：いまの向き先（$base）で流した CI の成功がない（向き先を変える前の CI は数えない）。CI が流れ直すのを待つか、コミットを足して push すること"
 
@@ -1419,6 +1521,7 @@ merge_gate() {
     jobs+="$(gh_get "repos/$repo/actions/runs/$id/jobs?per_page=100" --paginate)" || deny "PR #$n の CI のジョブを GitHub から読めないため止めた"
   done
   tree="$(gh_get "repos/$repo/git/trees/$sha?recursive=1")" || deny "PR #$n のファイルの一覧を GitHub から読めないため止めた"
+  [ -n "$tree" ] || deny "PR #$n のファイルの一覧が空なので止めた"
   specs="$(jq -r --arg re "$SPEC_FILES_RE" 'if (.tree | type) != "array" then error("tree") elif .truncated then "（ファイルが多すぎて、仕様の有無を確かめられない）" else ([.tree[].path | select(test($re)) | select(test("(^|/)(node_modules|vendor)/") | not)] | .[0] // "") end' <<<"$tree" 2>/dev/null)" \
     || deny "PR #$n のファイルの一覧が読めないため止めた"
   reason="$(jq -rs --argjson m "$manifest" --arg specs "$specs" '
@@ -1566,7 +1669,7 @@ commit_dirs() { # commit の行き先になりうるフォルダ
   for i in "${!CM_EXACT[@]}"; do if [ "${CM_EXACT[i]}" = 0 ]; then printf '%s\n' "$cwd"; fi; done
 }
 cm_static=1; commit_static || cm_static=0
-n1="$(printf '%s' "$COMMIT_TEXT" | grep -Eo 'git[[:space:]]+commit([^[:alnum:]_-]|$)' | wc -l || true)"
+n1="$(printf '%s' "$COMMIT_TEXT" | grep -Eo 'git[[:space:]]+commit([[:space:];&|()<>]|$)' | wc -l || true)"
 if [ "${#CM_DIR[@]}" -gt 0 ] || [ "$n1" -gt 0 ]; then
   while IFS= read -r d; do
     [ -n "$d" ] && [ -d "$d" ] && review_repo "$d" || continue
@@ -1587,10 +1690,16 @@ fi
 
 # ---- git push ----
 WORD='[A-Za-z0-9._/:@=-]+'
-# push の後ろの文字。空白だけにすると、git push>/dev/null のようにくっついた形を数え落とす
-PUSH_TEXT_RE='git[[:space:]]+push([^[:alnum:]_-]|$)'
+# 文字として出てくる push を数える。後ろを空白だけにすると、git push>/dev/null のようにくっついた形を数え落とす。
+# 引用符付きのヒアドキュメントがあるときは、文書に書いた `git push`（Markdown の書き方）を数えない
+push_count() { # push_count <コマンド>
+  local t="$1"
+  case "$raw_cmd" in *"<<'"* | *'<<"'*) t="${t//\`git push\`/}" ;; esac
+  printf '%s' "$t" | grep -Eo 'git[[:space:]]+push([][:space:];&|()<>`]|$)' | wc -l || true
+}
+n1="$(push_count "$cmd")"; n2="$(push_count "$cmd2")"
 PLAIN_PUSH_RE="^(cd $WORD && )?git( -C $WORD)? push( $WORD)*\$"
-if [ "${#PU_DIR[@]}" -gt 0 ] || has "$PUSH_TEXT_RE"; then
+if [ "${#PU_DIR[@]}" -gt 0 ] || [ $((n1 + n2)) -gt 0 ]; then
   set +e
   if [ "${#PU_DIR[@]}" -gt 0 ] && [ -n "$MIX_DENY" ]; then
     deny "git push と同じコマンドの中で、ブランチや push 先の設定を変えうる操作（$MIX_DENY）をしているため止めた。push の行き先を確かめられない。先にそれだけを流し、git push は別のコマンドで流すこと"
@@ -1613,8 +1722,6 @@ if [ "${#PU_DIR[@]}" -gt 0 ] || has "$PUSH_TEXT_RE"; then
   done
   # 単語に分けて見つけた数より、文字として出てくる数が多い：bash -c "…"・$(…)・xargs などの中にある push。
   # どこで何を push するかを読めないので、今いるフォルダで確かめたうえで、必ず確認を出す
-  n1="$(printf '%s' "$cmd" | grep -Eo "$PUSH_TEXT_RE" | wc -l)"
-  n2="$(printf '%s' "$cmd2" | grep -Eo "$PUSH_TEXT_RE" | wc -l)"
   if [ "$n1" -gt "${#PU_DIR[@]}" ] || [ "$n2" -gt "${#PU_DIR[@]}" ] || printf '%s' "$flat" | grep -Eq -- "$OPAQUE_TARGET_RE"; then
     PA=()
     judge_push "$cwd" 1
@@ -1672,6 +1779,13 @@ if has '(^|[;&|(`[:space:]])gh[[:space:]]+([^;&|]*[[:space:]])?pr[[:space:]]+(co
     allow "自動化の対象のリポジトリ（$pr_repo）の PR への書き込み"
   fi
   set -e
+fi
+
+if has 'xargs[[:space:]]([^;&|]*[[:space:]])?(git|gh([[:space:]]+(pr|api))?)[[:space:]]*($|[;&|)`])'; then
+  ask_later "xargs で git / gh のサブコマンドや引数を渡していて、何をするか確かめられない。中身を確かめてから許可すること"
+fi
+if has '(^|[;&|(`[:space:]])gh[[:space:]]+pr[[:space:]]+update-branch([^[:alnum:]_-]|$)'; then
+  ask_later "gh pr update-branch は、PR の元のブランチをリモートで書き換える。元が main / develop でないことを確かめてから許可すること"
 fi
 
 [ -z "$ASK_LATER" ] || ask "$ASK_LATER"
