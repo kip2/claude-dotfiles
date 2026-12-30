@@ -1,32 +1,37 @@
 # AI レビューの結果コメントの中身を確かめる。問題があれば理由を 1 行で、なければ空文字を返す。
-# 安全フック（guard-bash.sh の merge_gate）と、投稿の前の確認（skills/pr-gate/scripts/check-review.sh）が使う。
+# 安全フック（guard-bash.sh の merge_gate）が使う。コメントは hooks/review-bots.sh comment が作る。
 #
-# 使い方: jq -rR -s --arg sha <PR の先頭のコミット> -f review-gate.jq <コメントの本文>
+# 使い方: jq -rR -s --arg sha <先頭のコミット> --arg base <向き先との共通の祖先> --argjson docs_only <true|false> --argjson lines <変わった行の数> --argjson cfg <設定> -f review-gate.jq <本文>
+#   docs_only と lines は、コメントの中身ではなく、GitHub から読んだ PR の変更したファイルから出したものを渡す
 #
-# コメントの形（書き方は skills/pr-gate/SKILL.md）:
-#   1 行目が <!-- ai-review-gate --> で、```json のブロックが 1 つだけある
+# コメントの形: 1 行目が <!-- ai-review-gate --> で、```json のブロックが 1 つだけある
 
-def LENSES: ["correctness", "adversarial", "security", "tests", "scope", "privacy"];
 def filled: type == "string" and test("[^[:space:]]");
+def bot_name: if . == "code" then "コードレビュー役" else "セキュリティレビュー役" end;
 
-def problem($sha):
+def problem:
   if type != "object" then "結果が JSON のオブジェクトではない"
-  elif .version != 1 then "version が 1 ではない"
-  elif .head != $sha then "レビューしたコミット（\(.head // "なし")）が、PR の先頭のコミットと違う。最新のコミットでレビューし直すこと"
-  elif (.lenses | type) != "object" then "lenses がない"
-  elif (.findings | type) != "array" then "findings がない（指摘がなければ空の配列を書く）"
+  elif .version != 2 then "version が 2 ではない"
+  elif .head != $sha then "レビューしたコミット（\(.head // "なし")）が、PR の先頭のコミットと違う。最新のコミットで結果を作り直すこと"
+  elif .base != $base then "レビューした範囲（\(.base // "なし") から）が、PR の向き先と違う。comment --base <向き先のブランチ> で作り直すこと"
+  elif (.bots | type) != "object" then "bots がない"
+  elif (.findings | type) != "array" then "findings がない（指摘がなければ空の配列）"
   else
     . as $r
-    | [ (LENSES[] | . as $l | $r.lenses[$l]
-          | if type != "object" then "観点「\($l)」のレビューがない"
-            elif .verdict != "pass" then "観点「\($l)」が pass ではない"
-            elif (.by | filled | not) or (.summary | filled | not) then "観点「\($l)」に by（何でレビューしたか）か summary（見たこと）がない"
-            else empty end),
+    | (if $lines <= $cfg.small_lines then "small" else "full" end) as $size
+    | [ (("code", "security") as $b
+          | $r.bots[$b]
+          | if type != "object" then "\($b | bot_name)の結果がない"
+            elif $docs_only and .status == "skipped" then empty
+            elif .status == "skipped" then "\($b | bot_name)を動かしていないが、ドキュメントだけの変更ではない"
+            elif .status != "pass" then "\($b | bot_name)が pass ではない"
+            elif (.lenses | type) != "array" then "\($b | bot_name)に lenses がない"
+            else (($cfg[$b][$size] - .lenses) as $lack
+              | if ($lack | length) > 0 then "\($b | bot_name)の観点が足りない（\($lack | join("、"))）" else empty end) end),
         ($r.findings[]
           | if type != "object" then "findings の中に、オブジェクトでないものがある"
             else (.id // "?" | tostring) as $id
             | if (.id | filled | not) or (.title | filled | not) then "指摘「\($id)」に id か title がない"
-              elif (.lens | IN(LENSES[]) | not) then "指摘「\($id)」の lens が正しくない"
               elif (.severity | IN("critical", "high", "medium", "low") | not) then "指摘「\($id)」の severity が正しくない"
               elif (.status | IN("fixed", "rejected", "accepted", "open") | not) then "指摘「\($id)」の status が正しくない"
               elif .status == "open" then "指摘「\($id)」（\(.severity)）が未対応"
@@ -43,6 +48,6 @@ gsub("\r"; "")
   else [match("(^|\n)```json[ \t]*\n(?<body>.*?)\n```[ \t]*(\n|$)"; "gm") | .captures[] | select(.name == "body") | .string]
     | if length != 1 then "```json のブロックが 1 つではない（\(length) 個）"
       else (.[0] | try fromjson catch null) as $j
-        | if $j == null then "JSON として読めない" else ($j | problem($sha)) end
+        | if $j == null then "JSON として読めない" else ($j | problem) end
       end
   end

@@ -2,19 +2,21 @@
   "version": 1,
   "protect": [
     "hooks/",
+    "agents/",
     "settings.json",
     "install.sh",
     "orca.md",
     "skills/safety-rules/",
     "skills/pr-gate/",
-    "skills/new-project/"
+    "skills/new-project/",
+    "skills/review-bots/"
   ],
   "stages": {
     "unit": {
       "jobs": [
         "unit"
       ],
-      "run": "bash tests/run-guard-shards.sh 4 && bash tests/test-adhd-hooks.sh"
+      "run": "bash tests/run-guard-shards.sh 4 && bash tests/test-review-bots.sh && bash tests/test-adhd-hooks.sh"
     },
     "integration": {
       "jobs": [
@@ -40,5 +42,8 @@
       ],
       "run": "bash .github/ci/secrets.sh"
     }
+  },
+  "review": {
+    "not_docs": "(^|/)(CLAUDE|AGENTS|GEMINI|SKILL|copilot-instructions)[^/]*\\.md$|(^|/)(\\.[^/]+|agents|skills|output-styles|commands|prompts)/|^orca\\.md$"
   }
 }

@@ -14,9 +14,11 @@ TARGETS=(
   settings.json
   keybindings.json
   hooks
+  agents
   skills/new-project
   skills/safety-rules
   skills/pr-gate
+  skills/review-bots
   skills/next
   skills/bunkai
   skills/oku

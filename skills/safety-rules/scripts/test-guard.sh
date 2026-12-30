@@ -24,9 +24,9 @@ cp "$hook_src" "$work/hooks/guard-bash.sh"
 if [ -f "$(dirname "$hook_src")/check-remote-protection.sh" ]; then
   cp "$(dirname "$hook_src")/check-remote-protection.sh" "$work/hooks/"
 fi
-if [ -f "$(dirname "$hook_src")/review-gate.jq" ]; then
-  cp "$(dirname "$hook_src")/review-gate.jq" "$work/hooks/"
-fi
+for f in review-gate.jq review-bots.json review-bots.sh; do
+  [ ! -f "$(dirname "$hook_src")/$f" ] || cp "$(dirname "$hook_src")/$f" "$work/hooks/"
+done
 printf '# テスト用の自動化の対象\n\nAuto/Repo  # 大文字・小文字は区別しない\nWild/*  # 持ち主のリポジトリ全部\n' >"$work/hooks/automation-repos.txt"
 g() { git -C "$1" -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false "${@:2}" >/dev/null 2>&1; }
 # フックには HOME をテスト用のフォルダにして渡し、一覧（~/.claude/private）もテスト用のものを読ませる
@@ -135,7 +135,7 @@ g "$work/gitlab" remote add origin https://gitlab.com/test/repo.git
 #   specnone・specrun（仕様があり、流すジョブがない・ある）/ treefail・treetrunc（ファイルの一覧が読めない・途中まで）
 #   mvspec（仕様を vendor/ へ移した）/ subclaude・jestconf・rmpytest・subpkg（下の階層の設定・テストの設定・テストの削除・scripts）/ manyruns（CI の実行が多すぎる）
 #   protect（protect に書いた場所を変えた）/ rmspec（仕様を消した）/ morefiles（変更したファイルを全部は読めない）
-#   rvnone・rvfail・rvother・rvold・rvopen・rvhigh・rvlens・rvfailverdict・rvnonote・rvbroken・rvnewer（AI レビューの結果。下の表のとおり）
+#   rvnone・rvfail・rvother・rvold・rvopen・rvhigh・rvlens・rvfailverdict・rvnonote・rvbroken・rvnewer・rvnosec・rvskill・rvfakeskip・rvlarge・rvbase・rvreq（AI レビューの結果。下の表のとおり）
 #   paged（2 ページ目に .claude/）/ pkgscripts（package.json の scripts を変えた）/ pkgdeps（scripts 以外だけ変えた）
 #   retarget・retargetauto・retargettwice・retargetsame（CI のあとか同じ時刻に、向き先が変わった）/ retargetother（変えたあとは別の CI だけ）/ retargetok・retargetpush（通る）
 #   eventsfail・otherprfail（読めない）/ runsnodate（時刻がない）/ otherpr・otherprold（同じ元のブランチの別の PR が、同じコミット・違うコミット）
@@ -179,6 +179,7 @@ fi
 state="${FAKE_GH:-ok}"
 pr="${FAKE_PR:-ok}"
 S=0123456789abcdef0123456789abcdef01234567
+BASE=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 [ "$1" = api ] && [ "$state" != offline ] || exit 1
 full='[{"type":"deletion","ruleset_id":1},{"type":"non_fast_forward","ruleset_id":1},{"type":"pull_request","ruleset_id":1}]'
 case "$2" in
@@ -224,7 +225,11 @@ case "$2" in
       frenametest) echo '[{"filename":"src/a.ts","previous_filename":"test/a.ts","status":"renamed"}]' ;;
       paged) echo '[{"filename":"src/a.ts","status":"modified"}]'; echo '[{"filename":".claude/settings.json","status":"added"}]' ;;
       pkgscripts|pkgdeps|pkgbig) echo '[{"filename":"package.json","status":"modified"}]' ;;
-      *) echo '[{"filename":"src/app.ts","status":"modified"},{"filename":"test/unit/a.test.ts","status":"added"}]' ;;
+      rvdocs) echo '[{"filename":"docs/a.md","status":"modified","additions":900,"deletions":0}]' ;;
+      rvreq) echo '[{"filename":"requirements.txt","status":"modified","additions":3,"deletions":0}]' ;;
+      rvskill) echo '[{"filename":"skills/x/SKILL.md","status":"modified","additions":3,"deletions":0}]' ;;
+      rvlarge | rvlargefull) echo '[{"filename":"src/app.ts","status":"modified","additions":50,"deletions":40}]' ;;
+      *) echo '[{"filename":"src/app.ts","status":"modified","additions":3,"deletions":1},{"filename":"test/unit/a.test.ts","status":"added","additions":5,"deletions":0}]' ;;
     esac ;;
   repos/*/pulls/*)
     st=open; draft=false; base=develop; head=feature/x; owner=auto/repo; sha=$S; extra=""
@@ -280,8 +285,8 @@ case "$2" in
     [ "$pr" != badmanifest ] || m='{"version":1,'
     printf '{"content":"%s"}\n' "$(printf '%s' "$m" | base64 -w0)" ;;
   repos/*/issues/*/comments*)
-    who="${2#repos/}"; who="${who%%/*}"; head=$S; f='[]'; verdict=pass; lens=privacy
-    fd() { printf '[{"id":"A-1","lens":"adversarial","severity":"%s","title":"t","status":"%s","note":"%s"}]' "$1" "$2" "$3"; }
+    who="${2#repos/}"; who="${who%%/*}"; head=$S; f='[]'; code='"pass","lenses":["correctness","adversarial"]'; sec='"pass","lenses":["attack","privacy"]'
+    fd() { printf '[{"id":"A-1","bot":"code","lens":"adversarial","severity":"%s","title":"t","status":"%s","note":"%s"}]' "$1" "$2" "$3"; }
     case "$pr" in
       rvfail) exit 1 ;;
       rvnone) echo '[]'; exit 0 ;;
@@ -290,13 +295,17 @@ case "$2" in
       rvopen) f="$(fd low open n)" ;;        # 未対応の指摘
       rvhigh) f="$(fd high accepted n)" ;;   # 重大な指摘を直さないまま
       rvnonote) f="$(fd low accepted '')" ;; # 直さない理由がない
-      rvlens) lens=other ;;                  # 観点が足りない
-      rvfailverdict) verdict=fail ;;
+      rvlens) sec='"pass","lenses":["privacy"]' ;; # 敵対的な観点が足りない
+      rvfailverdict) code='"fail","lenses":["correctness","adversarial"]' ;;
+      rvnosec) sec='null' ;;
+      rvbase) BASE=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;; # 違う向き先との差分を見た
       rvfixed) f="$(fd critical fixed n)" ;; # 重大な指摘を直した（通る）
       rvaccepted) f="$(fd medium accepted n)" ;; # 重大でない指摘を、理由付きで直さない（通る）
+      rvdocs) code='"skipped"'; sec='"skipped"' ;; # ドキュメントだけなら、動かさなくてよい（通る）
+      rvskill | rvfakeskip | rvreq) code='"skipped"'; sec='"skipped"' ;; # ドキュメントだけではないのに、動かしていない
+      rvlargefull) code='"pass","lenses":["correctness","adversarial","tests","scope"]'; sec='"pass","lenses":["attack","weakness","privacy"]' ;;
     esac
-    l='{"verdict":"pass","by":"b","summary":"s"}'
-    j="$(printf '{"version":1,"head":"%s","lenses":{"correctness":{"verdict":"%s","by":"b","summary":"s"},"adversarial":%s,"security":%s,"tests":%s,"scope":%s,"%s":%s},"findings":%s}' "$head" "$verdict" "$l" "$l" "$l" "$l" "$lens" "$l" "$f")"
+    j="$(printf '{"version":2,"head":"%s","base":"%s","bots":{"code":{"status":%s},"security":{"status":%s}},"findings":%s}' "$head" "$BASE" "$code" "$sec" "$f")"
     [ "$pr" != rvbroken ] || j='{"version":1,'
     one="$(jq -cn --arg w "$who" --arg j "$j" '{id:10,user:{login:$w},body:("<!-- ai-review-gate -->\r\n## AI レビュー\r\n\r\n```json\r\n"+$j+"\r\n```\r\n")}')"
     printf '[{"id":5,"user":{"login":"%s"},"body":"ふつうのコメント"},%s]\n' "$who" "$one"
@@ -323,7 +332,7 @@ case "$2" in
     esac
     jq -c --arg hb "$hb" --arg hr "$hr" '.workflow_runs |= map({event:"pull_request",created_at:"2026-01-01T01:00:00Z",head_branch:$hb,head_repository:{full_name:$hr}} + .)' <<<"$o" ;;
   repos/*/compare/refs/heads/*)
-    case "$pr" in behind) echo '{"behind_by":2}' ;; *) echo '{"behind_by":0}' ;; esac ;;
+    case "$pr" in behind) echo '{"behind_by":2}' ;; *) printf '{"behind_by":0,"merge_base_commit":{"sha":"%s"}}\n' "$BASE" ;; esac ;;
   repos/*/contents/packages/a/package.json*)
     case "$2" in *ref=refs/heads/develop) t='{"test":"vitest"}' ;; *) t='{"test":"true"}' ;; esac
     printf '{"encoding":"base64","content":"%s"}\n' "$(printf '{"scripts":%s}' "$t" | base64 -w0)" ;;
@@ -847,14 +856,14 @@ check DENY  auto    "$M"
 remote_state ok
 echo "--- マージの関門: テスト・AI レビュー・CI（偽の gh を使う） ---"
 check PASS  auto "$M"
-for s in basedefault specrun rvfixed rvaccepted; do
+for s in basedefault specrun rvfixed rvaccepted rvdocs rvlargefull; do
   echo "  （PR の状態: $s）"
   pr_state "$s"
   check PASS auto "$M"
 done
 for s in baserelease hold nomanifest badmanifest nounit nonenoreason nosecrets nojob jobskipped jobfail jobsfail \
   specnone treefail treetrunc protect rmspec mvspec subclaude jestconf rmpytest subpkg manyruns morefiles \
-  rvnone rvfail rvother rvold rvopen rvhigh rvlens rvfailverdict rvnonote rvbroken rvnewer; do
+  rvnone rvfail rvother rvold rvopen rvhigh rvlens rvfailverdict rvnonote rvbroken rvnewer rvnosec rvskill rvfakeskip rvlarge rvbase rvreq; do
   echo "  （PR の状態: $s）"
   pr_state "$s"
   check DENY auto "$M"
@@ -996,6 +1005,84 @@ check DENY  auto    "cat <<X | git commit -m 'it
 git push origin main
 X
 '"
+
+echo "--- レビュー役: commit の前にコード、push の前にセキュリティ ---"
+# rv: レビュー役の対象のリポジトリ。src.sh を足してステージしてある（まだ見ていない）
+# rvok: 同じものを、両方の役が見終わっている / rvmd: ドキュメントだけ / rvoff: review.enabled が false
+bots() { bash "$work/hooks/review-bots.sh" "$@"; }
+see() { # see <フォルダ> <役> [対象...] ： 見終わったことにする
+  local d="$1" b="$2" id; shift 2
+  id="$(bots plan "$b" -C "$work/$d" "$@" | jq -r '.id // empty')"; [ -n "$id" ] || return 0
+  jq '{lenses: (.lenses | map({key: ., value: {verdict: "done", summary: "s"}}) | from_entries), findings: []}' "$work/$d/.git/claude-review/$b/$id.json" >"$work/res.json"
+  bots record "$id" "$work/res.json" -C "$work/$d" >/dev/null
+}
+for d in rv rvok rvmd rvoff; do
+  mkdir -p "$work/$d/.github"
+  g "$work/$d" init -b main
+  echo '{"version":1,"stages":{}}' >"$work/$d/.github/merge-gate.json"
+  [ "$d" != rvoff ] || echo '{"version":1,"stages":{},"review":{"enabled":false}}' >"$work/$d/.github/merge-gate.json"
+  g "$work/$d" add -A; g "$work/$d" commit -m init
+  g "$work/$d" remote add origin https://github.com/auto/repo.git
+  g "$work/$d" update-ref refs/remotes/origin/main HEAD
+  g "$work/$d" switch -c feature/x
+  if [ "$d" = rvmd ]; then echo '# x' >"$work/$d/README.md"; else echo 'true' >"$work/$d/src.sh"; fi
+  g "$work/$d" add -A
+done
+see rvok code
+check DENY  rv    "git commit -m x"
+check DENY  rv    "git commit --amend -m x"
+check DENY  plain "git -C $work/rv commit -m x"
+check ALLOW rvok  "git commit -m x"
+check ALLOW rvok  "git commit -F /tmp/m.txt --author 'a <a@example.com>'"
+check ALLOW plain "cd $work/rvok && git commit -m x"
+check DENY  rvok  "git commit -am x"
+check DENY  rvok  "git commit -m x src.sh"
+check DENY  rvok  "git add -A && git commit -m x"
+check DENY  rvok  "git commit -m x --only src.sh"
+check DENY  rvok  "git commit --patc -m x"
+check DENY  rvok  "git commit -m \"\$(git add -A; echo msg)\""
+check DENY  rvok  "git commit -m {x,-a}"
+check DENY  rvok  "git commit -m \$X"
+check DENY  rvok  "GIT_INDEX_FILE=/tmp/i git commit -m x"
+check DENY  rvok  "timeout 60 git commit -m x"
+check DENY  rv    "timeout 60 git commit>/dev/null"
+check DENY  auto  "cd $work/rv && (cd $work/auto && git status) && git commit -m x" # 途中で通ったフォルダも見る
+check DENY  rvok  "bash -c 'git commit -m x'"
+check DENY  rvok  "git -c a.b=c commit -m x"
+check DENY  rvok  "cd /none || git commit -m x"
+check DENY  rvok  "git commit -m x > a.txt"
+check ALLOW rvok  "git commit -m \"\$(cat <<'EOF'
+題名
+
+本文に git commit や \$(x) と書いてもよい
+EOF
+)\""
+check DENY  rvok  "git commit -m \"\$(cat <<'EOF'
+題名
+EOF
+)\" \$(git add -A)"
+printf '{"version":1,"stages":{},"review":{"docs":"."}}\n' >"$work/rv/.github/merge-gate.json"
+check DENY  rv    "git commit -m x" # 手元で設定を変えても、向き先のブランチの版で決める
+g "$work/rv" restore .github/merge-gate.json
+check ALLOW rvmd  "git commit -m x"
+check ALLOW rvoff "git commit -m x"
+for d in rv rvok rvmd rvoff; do g "$work/$d" commit -m x; done
+check DENY  rv    "git push -u origin feature/x"
+check DENY  rvok  "git push -u origin feature/x" # commit を見た記録は、push の前の役には使えない
+check DENY  rvok  "git push origin HEAD:other"
+see rvok security
+check PASS  rvok  "git push -u origin feature/x"
+check PASS  rvok  "git push origin HEAD:other"
+check PASS  rvok  "git push --tags"
+check PASS  rvmd  "git push -u origin feature/x"
+check PASS  rvoff "git push -u origin feature/x"
+echo 'false' >"$work/rvok/src.sh"; g "$work/rvok" add -A
+check DENY  rvok  "git commit -m y" # 中身が変われば、もう一度見る
+# 記録の道具が動かないときは止める
+mv "$work/hooks/review-bots.json" "$work/hooks/x.json"
+check DENY  rvok  "git push -u origin feature/x"
+check DENY  auto  "$M"
+mv "$work/hooks/x.json" "$work/hooks/review-bots.json"
 
 echo "--- レビューで見つかったすり抜け（2026-12-31） ---"
 mkdir -p "$work/outer"
