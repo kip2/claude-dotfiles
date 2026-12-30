@@ -34,7 +34,7 @@ repo_from_url() {
     | sed -E 's#/$##; s#\.git$##'
 }
 
-has_remote() { git -C "$dir" remote 2>/dev/null | grep -qx -- "$1"; }
+has_remote() { git -C "$dir" remote 2>/dev/null | grep -x -- "$1" >/dev/null; }
 
 # ---- 確認する相手（owner/repo）を決める ----
 repo=""
@@ -51,7 +51,7 @@ else
       remote="$(git -C "$dir" config --get-regexp '^remote\..*\.gh-resolved$' 2>/dev/null | awk '$2 == "base" { sub(/^remote\./, "", $1); sub(/\.gh-resolved$/, "", $1); print $1; exit }')"
       [ -n "$remote" ] || { has_remote upstream && remote=upstream; }
     else
-      branch="$(git -C "$dir" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+      branch="$(git -C "$dir" symbolic-ref -q HEAD 2>/dev/null || true)"; branch="${branch#refs/heads/}"
       [ -n "$branch" ] && remote="$(git -C "$dir" config --get "branch.$branch.remote" 2>/dev/null || true)"
     fi
     [ -n "$remote" ] || remote=origin

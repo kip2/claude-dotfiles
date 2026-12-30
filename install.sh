@@ -16,6 +16,7 @@ TARGETS=(
   hooks
   skills/new-project
   skills/safety-rules
+  skills/pr-gate
   skills/next
   skills/bunkai
   skills/oku

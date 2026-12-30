@@ -12,6 +12,8 @@
       "Bash(gh pr view *)",
       "Bash(gh pr list *)",
       "Bash(gh pr checks *)",
+      "Bash(gh pr diff *)",
+      "Bash(gh run list *)",
       "Bash(gh run view *)",
       "Bash(gh issue view *)"
     ],
@@ -138,9 +140,6 @@
       "Bash(git stash drop *)",
       "Bash(git stash clear *)",
       "Bash(git config *)",
-      "Bash(gh pr comment *)",
-      "Bash(gh pr edit *)",
-      "Bash(gh pr ready *)",
       "Bash(gh repo create *)",
       "Bash(pacman *)",
       "Bash(yay *)",

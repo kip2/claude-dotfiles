@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "protect": [],
+  "stages": {
+    "unit": { "none": "まだ実装がない。最初のコードと一緒に、none を消して jobs と run を書く" },
+    "integration": { "none": "まだ実装がない。最初のコードと一緒に、none を消して jobs と run を書く" },
+    "formal": { "jobs": ["formal"], "run": "bash .github/ci/formal.sh" },
+    "static": { "jobs": ["static"], "run": "bash .github/ci/static.sh" },
+    "secrets": { "jobs": ["secrets"], "run": "bash .github/ci/secrets.sh" }
+  }
+}
