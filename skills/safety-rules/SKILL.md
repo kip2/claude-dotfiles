@@ -24,7 +24,8 @@ description: Claude Code の安全ルール（権限ルール deny/ask、危険�
 | スクリプト | 用途 |
 |---|---|
 | `bash ~/.claude/skills/safety-rules/scripts/show-rules.sh [プロジェクトのディレクトリ]` | 両方の層のルールを一覧表示する |
-| `bash ~/.claude/skills/safety-rules/scripts/test-guard.sh [フックのパス]` | 安全フックのテスト（258 件以上。GitHub 側の保護の確認と、自動化の対象のマージの条件は偽の gh で試すので、ネットワークに出ない。`VERBOSE=1` を付けると、止めた理由も出す） |
+| `bash ~/.claude/skills/safety-rules/scripts/test-guard.sh [フックのパス]` | 安全フックのテスト（577 件以上。`SHARD=0/4`〜`3/4` を付けて同時に流すと速い。GitHub 側の保護の確認と、自動化の対象のマージの条件は偽の gh で試すので、ネットワークに出ない。`VERBOSE=1` を付けると、止めた理由も出す） |
+| `bash ~/.claude/skills/safety-rules/scripts/private-settings.sh [--check]` | AI に渡さないデータの一覧（`~/.claude/private/`。git に入れない）から、権限ルールの deny と `denyRead` を作る（`--check` を付けると、管理用の設定の置き場所にあるものが最新かの点検だけ） |
 | `bash ~/.claude/hooks/check-remote-protection.sh <ディレクトリ> push` | push 先の GitHub 側の保護を確認する（安全フックも push / PR 作成の前に使う） |
 | `bash ~/.claude/skills/safety-rules/scripts/sync-safety-doc.sh [--check]` | プロジェクトの `docs/05_safety.md` のルール一覧を作り直す（`--check` を付けると点検だけ） |
 
@@ -49,6 +50,7 @@ description: Claude Code の安全ルール（権限ルール deny/ask、危険�
    - コマンドを止めたい → `permissions.deny` に `Bash(コマンド *)` を足す。`&&` や `|` の途中に書かれても止めたいなら、安全フックにも `check` の行を足す（削除に関するものは `check_del`）。
    - 実行前に確認を出したい → `permissions.ask` に足す。
    - ファイルを読ませたくない → `Read(パス)` を deny に足す。書かせたくない → `Edit(パス)` を足す。
+   - AI に渡さないデータを足したい → `~/.claude/private/paths.txt` に 1 行足し（道具・ページは `tools.txt`、保護ファイルは `guards.txt`）、`private-settings.sh` を動かして、表示されたコマンドをユーザーに渡す。場所の名前を、git に入るファイルやコミットメッセージに書かない。
    - パスの書き方: `./x` はプロジェクトから見た相対パス、`~/x` はホーム、`//x` は絶対パス。`!` で除外する書き方は**使えない**。
    - 通信を許可したい → プロジェクトの `settings.json` と `strict-settings.json` の **両方** の `allowedDomains` に足す。
 5. **ルールを緩める変更**（deny や ask から外す、ドメインを足す、フックのルールを外す）の場合は、変更内容と、それで何が危なくなるかを具体的に示し、**ユーザーが明示的に OK してから**編集する。

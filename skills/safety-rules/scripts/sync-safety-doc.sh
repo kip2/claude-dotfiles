@@ -60,7 +60,7 @@ generate() {
   grep -E "^check(_del)? '" "$hook" | sed -E "s/^check(_del)? '.*' ['\"](.*)['\"]$/- \2/; s/。\\\$PROTECT_MSG//"
   echo "- git restore .（作業中の変更をすべて捨てる。--staged だけなら許可）"
   echo "- core.hooksPath の変更（.githooks 以外）"
-  echo "- main / develop にいるときの push・commit・merge・cherry-pick・revert・am・rebase"
+  echo "- main / develop にいるときの push・commit・merge・cherry-pick・revert・am・rebase（remote が 1 つもないリポジトリでは、push だけ）"
   echo "- gh api の書き込み（GET 以外。-f / -F / --input で値を渡すものも含む）"
   echo "- gh pr merge（通すのは、向き先が batch/ で始まり、CI がすべて成功した作業ブランチの PR を「gh pr merge <番号> --squash [--delete-branch] --match-head-commit <SHA>」の形でマージするときと、自動化の対象のリポジトリ（~/.claude/hooks/automation-repos.txt）で条件を満たす develop 向けの PR だけ。それ以外の develop・main 向けと --admin・--auto は止める）"
   echo "- push / PR 作成の前に GitHub 側の保護を確認し、足りないとき・確認できないときは止める（Private で保護がないときは毎回確認を出す）"

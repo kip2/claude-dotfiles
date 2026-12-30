@@ -1,0 +1,5 @@
+# AI に渡さないデータを開く道具とページの見本。~/.claude/private/tools.txt に写して書き換える（1 行に 1 つ、ファイル名だけ）
+# 安全フック（guard-bash.sh）が、実行する・ブラウザで開くのを止める。中身を読む・編集する・git で扱うのは止めない。
+
+example-import.mjs
+example-viewer.html

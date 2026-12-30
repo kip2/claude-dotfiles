@@ -3,6 +3,7 @@
 # 使い方: bash ~/.claude/skills/safety-rules/scripts/test-guard.sh [フックのパス]
 #   フックのパスを省くと ~/.claude/hooks/guard-bash.sh をテストする。
 #   VERBOSE=1 を付けると、止めた・確認を出した理由も表示する。
+#   SHARD=0/4 のように付けると、4 つに分けた 0 番目だけを試す（0〜3 を同時に流すと速い）。
 #
 # 注意: テストしたいコマンドを Bash に直接書くと、安全フックがそれ自体を止めてしまう。
 #       ケースは必ずこのファイルに書いてから実行すること。
@@ -24,8 +25,30 @@ if [ -f "$(dirname "$hook_src")/check-remote-protection.sh" ]; then
   cp "$(dirname "$hook_src")/check-remote-protection.sh" "$work/hooks/"
 fi
 printf '# テスト用の自動化の対象\n\nAuto/Repo  # 大文字・小文字は区別しない\n' >"$work/hooks/automation-repos.txt"
-hook="$work/hooks/guard-bash.sh"
 g() { git -C "$1" -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false "${@:2}" >/dev/null 2>&1; }
+# フックには HOME をテスト用のフォルダにして渡し、一覧（~/.claude/private）もテスト用のものを読ませる
+PRIV="$work/home/.claude/private"; mkdir -p "$PRIV"
+# AI に渡さないデータの一覧も、テスト用のものにする。中身は架空の空ファイルだけ
+printf '# テスト用\n%s\n%s/\n~/guard-test-private\n\n秘蔵\n' "$work/app/秘蔵" "$work/gdrive/vault" >"$PRIV/paths.txt"
+printf '# テスト用\n集計.mjs\n台帳を取り込む.mjs\n仕分け.mjs\n持ち出し.mjs\n' >"$PRIV/tools.txt"
+mkdir -p "$work/app/秘蔵/画像" "$work/app/工具" "$work/app/src" "$work/app/見本データ" "$work/gdrive/vault"
+touch "$work/app/秘蔵/一覧.json" "$work/app/秘蔵/画像/a.jpg" "$work/app/README.md" "$work/gdrive/vault/a.jpg"
+ln -s 秘蔵/画像 "$work/app/画像へのリンク"
+printf '見本帳.html\n台帳の表示.html\n' >>"$PRIV/tools.txt"
+printf '秘蔵_持ち出し用\n控え_*.json\n台帳_*.csv\ndirect:%s\n' "$work/conf/browser" >>"$PRIV/paths.txt"
+printf '%s\n' "$work/guarded/工具/番人.mjs" >"$PRIV/guards.txt"
+mkdir -p "$work/downloads" "$work/usb/秘蔵_持ち出し用" "$work/conf/browser/IndexedDB" "$work/conf/other" "$work/guarded/工具"
+touch "$work/downloads/控え_1.json" "$work/downloads/memo.json" "$work/guarded/工具/集計.mjs"
+# 保護ファイルの入ったリポジトリ。タグ old は保護ファイルが入る前、new は入った後
+g "$work/guarded" init -b work
+g "$work/guarded" add -A
+g "$work/guarded" commit -m old
+g "$work/guarded" tag old
+touch "$work/guarded/工具/番人.mjs"
+g "$work/guarded" add -A
+g "$work/guarded" commit -m guard
+g "$work/guarded" tag new
+hook="$work/hooks/guard-bash.sh"
 
 mkdir -p "$work/plain" "$work/empty" "$work/main" "$work/develop" "$work/feature"
 g "$work/empty" init -b develop
@@ -45,6 +68,17 @@ for d in "dev space" "feat space"; do
   g "$work/$d" switch -c develop
 done
 g "$work/feat space" switch -c feature/y
+# main / develop のチェックアウトは、remote のあるリポジトリにする（remote がないと commit・取り込みが許されるため）
+for d in main develop "dev space"; do
+  g "$work/$d" remote add origin https://github.com/test/repo.git
+done
+# remote が 1 つもないリポジトリ。localmain は main、localdev は develop にいる
+mkdir -p "$work/localmain/sub" "$work/localdev"
+for d in localmain localdev; do
+  g "$work/$d" init -b main
+  g "$work/$d" commit --allow-empty -m init
+done
+g "$work/localdev" switch -c develop
 # 自動化の対象のリポジトリ（auto/repo）。auto は作業ブランチ、autowip は作業ブランチではない名前にいる
 mkdir -p "$work/auto" "$work/autowip"
 for d in auto autowip; do
@@ -185,14 +219,19 @@ prview_state() { export FAKE_PRVIEW="$1"; }
 
 fail=0
 total=0
+ran=0
+UNSANDBOXED=false # true にすると、サンドボックスを外す指定（dangerouslyDisableSandbox）付きで試す
 check() { # check <ALLOW|DENY|ASK> <plain|empty|main|develop|feature|gitlab|auto|autowip> <コマンド>
   local expect="$1" where="$2" cmd="$3" out got
   total=$((total + 1))
-  out=$(jq -n --arg c "$cmd" --arg d "$work/$where" '{tool_input:{command:$c},cwd:$d}' | bash "$hook")
+  if [ -n "${SHARD:-}" ] && [ $((total % ${SHARD#*/})) -ne "${SHARD%/*}" ]; then return 0; fi
+  ran=$((ran + 1))
+  out=$(jq -n --arg c "$cmd" --arg d "$work/$where" --argjson u "$UNSANDBOXED" \
+    '{tool_input:({command:$c} + if $u then {dangerouslyDisableSandbox:true} else {} end),cwd:$d}' | HOME="$work/home" bash "$hook") || out="フックが途中で落ちた"
   case "$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$out" 2>/dev/null)" in
     deny) got=DENY ;;
     ask) got=ASK ;;
-    *) if [ -n "$out" ]; then got=DENY; else got=ALLOW; fi ;;
+    *) if [ -n "$out" ]; then got=ERROR; else got=ALLOW; fi ;;
   esac
   if [ "$got" = "$expect" ]; then
     printf 'ok    %-5s [%-7s] %s\n' "$got" "$where" "$cmd"
@@ -204,6 +243,28 @@ check() { # check <ALLOW|DENY|ASK> <plain|empty|main|develop|feature|gitlab|auto
     printf 'FAIL  %-5s [%-7s] %s（期待値 %s）\n' "$got" "$where" "$cmd" "$expect"
     fail=1
   fi
+}
+
+check_mcp() { # check_mcp <ALLOW|DENY> <渡す値> ： Bash のほかのツール（MCP のブラウザなど）
+  local out got=ALLOW
+  total=$((total + 1))
+  if [ -n "${SHARD:-}" ] && [ $((total % ${SHARD#*/})) -ne "${SHARD%/*}" ]; then return 0; fi
+  ran=$((ran + 1))
+  out=$(jq -n --arg v "$2" --arg d "$work/plain" '{tool_name:"mcp__browser__open",tool_input:{opts:{url:$v}},cwd:$d}' | HOME="$work/home" bash "$hook") || got=ERROR
+  [ -z "$out" ] || got=DENY
+  if [ "$got" = "$1" ]; then printf 'ok    %-5s [mcp    ] %s\n' "$got" "$2"
+  else printf 'FAIL  %-5s [mcp    ] %s（期待値 %s）\n' "$got" "$2" "$1"; fail=1; fi
+}
+
+check_tool() { # check_tool <ALLOW|DENY> <ツール> <フォルダ> <入力の JSON（@W は一時ディレクトリ）> ： ファイル用のツール
+  local out got=ALLOW
+  total=$((total + 1))
+  if [ -n "${SHARD:-}" ] && [ $((total % ${SHARD#*/})) -ne "${SHARD%/*}" ]; then return 0; fi
+  ran=$((ran + 1))
+  out=$(jq -n --arg t "$2" --arg d "$work/$3" --argjson i "${4//@W/$work}" '{tool_name:$t,tool_input:$i,cwd:$d}' | HOME="$work/home" bash "$hook") || got=ERROR
+  [ -z "$out" ] || got=DENY
+  if [ "$got" = "$1" ]; then printf 'ok    %-5s [%-7s] %s %s\n' "$got" "$3" "$2" "$4"
+  else printf 'FAIL  %-5s [%-7s] %s %s（期待値 %s）\n' "$got" "$3" "$2" "$4" "$1"; fail=1; fi
 }
 
 echo "--- 許可されるべきもの ---"
@@ -499,6 +560,39 @@ check ALLOW feature "cd $work/develop && git status"
 check ALLOW feature "cd $work/feature && git rebase --continue"
 check ALLOW empty   "git -C . commit -m init"
 
+echo "--- remote が 1 つもないリポジトリでは、main / develop への commit・取り込みを許す（push は止める） ---"
+check ALLOW localmain "git commit -m x"
+check ALLOW localmain "git merge feature/x"
+check ALLOW localmain "git cherry-pick abc123"
+check ALLOW localmain "git revert abc123"
+check ALLOW localmain "git am x.patch"
+check ALLOW localmain "git rebase feature/x"
+check ALLOW localmain "git commit -m 'eval を足す'"
+check ALLOW localdev  "git commit -am x"
+check ALLOW localdev  "git merge --no-ff feature/x"
+check ALLOW feature   "git -C $work/localmain commit -m x"
+check ALLOW feature   "git -C $work/localmain/sub merge feature/x"
+check ALLOW feature   "cd $work/localdev && git commit -m x"
+check DENY  localmain "git push"
+check DENY  localmain "git push origin main"
+check DENY  localmain "git push https://github.com/test/repo.git HEAD"
+check DENY  localdev  "git push -u origin HEAD"
+check DENY  localmain "git remote add origin https://github.com/test/repo.git"
+check DENY  localmain "git commit -m x && git push"
+check DENY  localmain "git commit --no-verify -m x"
+# 例外は対象のリポジトリごとに見る：remote のあるリポジトリの main / develop を指すと止める
+check DENY  localmain "git -C $work/main commit -m x"
+check DENY  localmain "cd $work/develop && git merge feature/x"
+check DENY  localmain "git commit -m x && git -C ../main commit -m x"
+# 対象を確かめられない形は、例外にしない
+check DENY  localmain "git --git-dir=$work/main/.git commit -m x"
+check DENY  localmain "GIT_DIR=$work/main/.git git commit -m x"
+check DENY  localmain "bash -c 'cd $work/main && git commit -m x'"
+check DENY  localmain "eval 'git -C $work/main commit -m x'"
+check DENY  localmain "echo $work/main | xargs -I{} git -C {} commit -m x"
+check DENY  localmain "git -C $work/nothing commit -m x"
+check DENY  localmain "git -C \$X commit -m x"
+
 echo "--- 引用符で囲んだ全体オプションの値（空白入り）でも、push などの判定をすり抜けない ---"
 check DENY  feature "git -C \"$work/feat space\" push -f origin feature/y"
 check DENY  feature "git -C '$work/feat space' push --force origin feature/y"
@@ -611,6 +705,213 @@ check DENY  auto    "$M"
 pr_state ok
 prview_state develop
 
+echo "--- AI に渡さないデータ（~/.claude/private の一覧） ---"
+A="$work/app"
+# 対象の場所を指すもの（書き方を変えても止める）
+check DENY app     "cat 秘蔵/一覧.json"
+check DENY app     "ls 秘蔵"
+check DENY app     "ls -la ./秘蔵/"
+check DENY app     "cd 秘蔵 && ls"
+check DENY app     "cat \"秘蔵/画像/a.jpg\""
+check DENY app     "cat 秘\"蔵\"/一覧.json"
+check DENY app     "cat 秘?/一覧.json"
+check DENY app     "cat 秘*/一覧.json"
+check DENY app     "cat */一覧.json"
+check DENY app     "cat {src,秘蔵}/x"
+check DENY app     "cat <秘蔵/一覧.json"
+check DENY app     "cp x.jpg 秘蔵/画像/"
+check DENY app     "base64 --input=秘蔵/画像/a.jpg"
+check DENY app     "cat 画像へのリンク/a.jpg"
+check DENY app     "git log -p -- 秘蔵/"
+check DENY app     "python3 -c \"print(open('秘蔵/一覧.json').read())\""
+check DENY app     "node -e \"fs.readdirSync('秘蔵')\""
+check DENY app     "bash -c 'cd $A && cat 秘蔵/一覧.json'"
+check DENY app     "D=$A/秘蔵; cat \$D/一覧.json"
+check DENY app/src "cat ../秘蔵/一覧.json"
+check DENY app/src "cd .. && cat 秘蔵/一覧.json"
+check DENY app/秘蔵 "ls"
+check DENY plain   "cat $A/秘蔵/一覧.json"
+check DENY plain   "cd $A && cat ./秘蔵/一覧.json"
+check DENY plain   "ls /somewhere/else/秘蔵/"
+# フォルダの名前ではなく、パスだけで書いた場所
+check DENY plain   "cat $work/gdrive/vault/a.jpg"
+check DENY plain   "cat ../gdrive/vault/a.jpg"
+check DENY gdrive  "cat vault/a.jpg"
+check DENY gdrive  "cat vau*/a.jpg"
+check DENY plain   "cat ~/guard-test-private/a.jpg"
+check DENY plain   "cat \$HOME/guard-test-private/a.jpg"
+check DENY plain   "cat \"\${HOME}/guard-test-private/a.jpg\""
+# 対象を含む親フォルダを、まるごと読む・写すもの
+check DENY app     "grep -rn foo ."
+check DENY app     "grep -rn foo"
+check DENY app     "rg foo"
+check DENY plain   "rg --no-ignore foo $A"
+check DENY plain   "tar czf /tmp/x.tgz $A"
+check DENY plain   "tar -czf /tmp/x.tgz -C $A ."
+check DENY plain   "cp -r $A /tmp/copy"
+check DENY plain   "ln -s $A /tmp/link"
+check DENY gdrive  "zip -r /tmp/x.zip ."
+check DENY app     "find . -name '*.json' -exec cat {} +"
+check DENY app     "find . -type f | xargs cat"
+check DENY app     "git add -f ."
+check DENY app     "python3 -m http.server"
+# 対象のデータを開く道具の実行
+check DENY app     "node 工具/集計.mjs"
+check DENY app     "node ./工具/台帳を取り込む.mjs 一覧.json"
+check DENY app     "cd 工具 && node 仕分け.mjs"
+check DENY app     "npm test && node 工具/持ち出し.mjs 出す /tmp/x"
+check DENY app     "FOO=1 timeout 60 node 工具/集計.mjs"
+check DENY app     "./工具/集計.mjs"
+check DENY app     "bash -c 'node 工具/集計.mjs'"
+check DENY app     "node -e \"import('./工具/集計.mjs')\""
+check DENY app     "echo 工具/集計.mjs | xargs -I{} node 工具/集計.mjs"
+check DENY plain   "node $A/工具/集計.mjs"
+# サンドボックスを外す実行：対象の近くでは止める
+UNSANDBOXED=true
+check DENY app     "node src/main.js"
+check DENY app     "python3 scan.py"
+check DENY app/src "node main.js"
+check DENY plain   "cd $A && node src/main.js"
+check DENY plain   "python3 scan.py $A"
+check DENY plain   "python3 scan.py $work"
+check ALLOW app    "git status"
+check ALLOW app    "gh pr view 1"
+check ALLOW plain  "node src/main.js"
+check ALLOW plain  "ls /usr"
+UNSANDBOXED=false
+# 止めてはいけない、似たもの
+check ALLOW app    "ls"
+check ALLOW app    "cat README.md"
+check ALLOW app    "node src/main.js"
+check ALLOW app    "npm test"
+check ALLOW app    "cat 見本データ/一覧.json"
+check ALLOW app    "cat 秘蔵っ子.md"
+check ALLOW app    "cat *.md"
+check ALLOW app    "cat 工具/集計.mjs"
+check ALLOW app    "sed -n 1,20p 工具/集計.mjs"
+check ALLOW app    "node --check 工具/集計.mjs"
+check ALLOW app    "node 工具/集計.test.mjs"
+check ALLOW app    "node 工具/計.mjs"
+check ALLOW app    "git add 工具/集計.mjs"
+check ALLOW app    "git add -A"
+check ALLOW app    "git commit -m '秘蔵の番人を直す'"
+check ALLOW app    "grep -rn foo src"
+check ALLOW app    "grep -n foo README.md"
+check ALLOW app    "grep -rn --exclude-dir=秘蔵 foo ."
+check ALLOW app    "rg -g '!秘蔵/**' foo"
+check ALLOW app    "rg foo src"
+check ALLOW app    "find . -name '*.mjs'"
+check ALLOW app    "cp -r src /tmp/copy"
+check ALLOW app    "cp -r /tmp/copy ."
+check ALLOW plain  "tar xzf /tmp/x.tgz -C $A"
+check ALLOW plain  "cp $work/gdrive/other.txt ."
+check ALLOW plain  "cat $work/gdrive/vault-memo.txt"
+check ALLOW plain  "rg foo"
+
+echo "--- 名前のパターン・ブラウザの保存データ ---"
+D="$work/downloads"
+check DENY plain   "cat ~/Downloads/控え_20261230.json"
+check DENY plain   "head -1 $D/台帳_12月.csv"
+check DENY plain   "python3 -c \"open('$D/控え_1.json')\""
+check DENY plain   "cat $D/*.json"
+check DENY plain   "cat $D/*"
+check DENY plain   "grep -r foo $D"
+check DENY plain   "cp -r $D /tmp/copy"
+check DENY downloads "rg foo"
+check DENY plain   "ls /run/media/me/USB/秘蔵_持ち出し用/"
+check DENY plain   "cp -r $work/usb /tmp/copy"
+check DENY plain   "strings $work/conf/browser/IndexedDB/x.ldb"
+check DENY conf    "ls browser"
+check ALLOW plain  "cat $D/memo.json"
+check ALLOW plain  "cat $D/m*.json"
+check ALLOW plain  "ls $D"
+check ALLOW plain  "cat 控えの作り方.md"
+check ALLOW plain  "ls $work/conf"
+check ALLOW plain  "grep -r foo $work/conf/other"
+
+echo "--- 対象のデータを表示するページ ---"
+check DENY app     "orca-ide goto --url file://$A/見本帳.html"
+check DENY app     "orca-ide tab create --url 'http://localhost:8000/%E8%A6%8B%E6%9C%AC%E5%B8%B3.html'"
+check DENY app     "xdg-open 台帳の表示.html"
+check DENY app     "chromium --headless --screenshot 見本帳.html"
+check ALLOW app    "grep -n indexedDB 見本帳.html"
+check ALLOW app    "git add 見本帳.html"
+check ALLOW app    "orca-ide goto --url http://localhost:8000/index.html"
+check ALLOW app    "orca-ide orchestration send --body '見本帳.html を直した'"
+check_mcp DENY  "file://$A/見本帳.html"
+check_mcp DENY  "file://$A/%E7%A7%98%E8%94%B5/a.jpg"
+check_mcp DENY  "$work/gdrive/vault/a.jpg"
+check_mcp ALLOW "https://example.com/index.html"
+check_mcp ALLOW "秘蔵の話"
+
+echo "--- ファイル用のツール ---"
+check_tool DENY  Read  plain   '{"file_path":"@W/app/秘蔵/一覧.json"}'
+check_tool DENY  Read  plain   '{"file_path":"@W/gdrive/vault/a.jpg"}'
+check_tool DENY  Read  plain   '{"file_path":"@W/app/画像へのリンク/a.jpg"}'
+check_tool DENY  Read  plain   '{"file_path":"@W/downloads/控え_1.json"}'
+check_tool DENY  Read  plain   '{"file_path":"@W/conf/browser/IndexedDB/x"}'
+check_tool DENY  Write plain   '{"file_path":"@W/app/秘蔵/x.txt","content":"x"}'
+check_tool DENY  NotebookEdit plain '{"notebook_path":"@W/app/秘蔵/x.ipynb","new_source":"x"}'
+check_tool DENY  Edit  guarded '{"file_path":"@W/guarded/工具/番人.mjs","old_string":"a","new_string":"b"}'
+check_tool DENY  Grep  app     '{"pattern":"foo"}'
+check_tool DENY  Grep  plain   '{"pattern":"foo","path":"@W/app"}'
+check_tool DENY  Grep  plain   '{"pattern":"foo","path":"@W/app/秘蔵"}'
+check_tool DENY  Grep  plain   '{"pattern":"foo","path":"@W/downloads"}'
+check_tool DENY  Glob  app     '{"pattern":"秘蔵/**"}'
+check_tool ALLOW Read  plain   '{"file_path":"@W/app/README.md"}'
+check_tool ALLOW Read  guarded '{"file_path":"@W/guarded/工具/番人.mjs"}'
+check_tool ALLOW Read  plain   '{"file_path":"@W/downloads/memo.json"}'
+check_tool ALLOW Edit  app     '{"file_path":"@W/app/README.md","old_string":"a","new_string":"秘蔵/ は git に入れない"}'
+check_tool ALLOW Write app     '{"file_path":"@W/app/src/new.js","content":"open(\"秘蔵/一覧.json\")"}'
+check_tool ALLOW Grep  app     '{"pattern":"foo","path":"src"}'
+check_tool ALLOW Grep  app     '{"pattern":"foo","glob":"!秘蔵/**"}'
+check_tool ALLOW Glob  app     '{"pattern":"src/**/*.js"}'
+
+echo "--- 切り離して動かす形 ---"
+check DENY app     "nohup node 工具/集計.mjs &"
+check DENY app     "setsid node 工具/集計.mjs"
+check DENY plain   "systemd-run --user node $A/工具/集計.mjs"
+check DENY plain   "echo 'node 集計.mjs' | at now"
+check DENY plain   "orca-ide terminal send --text 'node 工具/集計.mjs'"
+check DENY app     "nohup node src/main.js"
+check DENY plain   "systemd-run --user --working-directory=$A node src/main.js"
+check ALLOW plain  "nohup npm run dev"
+check ALLOW plain  "echo look at 集計.mjs"
+
+echo "--- 保護ファイルと、保護ファイルのない古い版 ---"
+G="$work/guarded"
+check DENY guarded "git checkout old"
+check DENY guarded "git switch --detach old"
+check DENY guarded "git checkout old -- 工具/集計.mjs"
+check DENY guarded "git restore --source=old 工具/集計.mjs"
+check DENY guarded "git show old:工具/集計.mjs"
+check DENY guarded "git show HEAD~1:工具/集計.mjs | node -"
+check DENY guarded "git archive old"
+check DENY guarded "git worktree add /tmp/x old"
+check DENY guarded "git revert new"
+check DENY plain   "git -C $G checkout old"
+check DENY plain   "cd $G && git checkout old"
+check DENY guarded "sed -i s/a/b/ 工具/番人.mjs"
+check DENY guarded "echo > 工具/番人.mjs"
+check DENY guarded "echo x >工具/番人.mjs"
+check DENY guarded "cd 工具 && cp /tmp/x 番人.mjs"
+check DENY guarded "rm 工具/番人.mjs"
+check DENY guarded "mv 工具 工具2"
+check DENY guarded "git checkout HEAD -- 工具/番人.mjs"
+check DENY guarded "git rm 工具/番人.mjs"
+check DENY guarded "python3 -c \"open('工具/番人.mjs','w')\""
+check ALLOW guarded "git checkout new"
+check ALLOW guarded "git checkout -b feature/x"
+check ALLOW guarded "git checkout 工具/集計.mjs"
+check ALLOW guarded "git show new:工具/集計.mjs"
+check ALLOW guarded "git show old --stat"
+check ALLOW guarded "git log --oneline old"
+check ALLOW guarded "cat 工具/番人.mjs"
+check ALLOW guarded "git diff 工具/番人.mjs"
+check ALLOW guarded "node 工具/番人.mjs"
+check ALLOW guarded "mv README.md docs.md"
+check ALLOW feature "git checkout develop"
+
 echo "--- 秘密情報 ---"
 check DENY plain "cat .env"
 check DENY plain "cat .env.local"
@@ -620,4 +921,4 @@ check DENY plain "cp ~/.aws/credentials ."
 check DENY plain "cat ~/.claude/.credentials.json"
 
 echo
-if [ $fail -eq 0 ]; then echo "すべて成功（$total 件）"; else echo "失敗あり（全 $total 件）"; exit 1; fi
+if [ $fail -eq 0 ]; then echo "すべて成功（$ran 件）"; else echo "失敗あり（全 $ran 件）"; exit 1; fi

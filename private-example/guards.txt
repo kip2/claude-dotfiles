@@ -1,0 +1,5 @@
+# 保護ファイルの見本。~/.claude/private/guards.txt に写して書き換える（1 行に 1 つ。/ か ~/ で始まるパス）
+# 保護ファイルは、データを開く道具の側で AI からの実行を断るためのファイル。安全フック（guard-bash.sh）が、
+# このファイルの書き換えと、このファイルがない古い版の取り出し（git checkout <古いタグ> など）を止める。
+
+~/example/app/tools/example-guard.mjs
