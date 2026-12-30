@@ -2,6 +2,7 @@
   "version": 1,
   "protect": [
     "hooks/",
+    "tests/",
     "agents/",
     "settings.json",
     "install.sh",

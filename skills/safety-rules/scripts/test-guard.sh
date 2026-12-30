@@ -137,6 +137,7 @@ g "$work/gitlab" remote add origin https://gitlab.com/test/repo.git
 #   protect（protect に書いた場所を変えた）/ rmspec（仕様を消した）/ morefiles（変更したファイルを全部は読めない）
 #   rvnone・rvfail・rvother・rvold・rvopen・rvhigh・rvlens・rvfailverdict・rvnonote・rvbroken・rvnewer・rvnosec・rvskill・rvfakeskip・rvlarge・rvbase・rvreq（AI レビューの結果。下の表のとおり）
 #   paged（2 ページ目に .claude/）/ pkgscripts（package.json の scripts を変えた）/ pkgdeps（scripts 以外だけ変えた）
+#   file:<パス>（そのファイルだけを変えた）/ pkgfield:<欄>（package.json にその欄を足した）/ pkgempty（中身のない jest の欄を足した）/ pkgaddjest・pkgaddplain（jest の欄がある・依存だけの package.json を足した）
 #   retarget・retargetauto・retargettwice・retargetsame（CI のあとか同じ時刻に、向き先が変わった）/ retargetother（変えたあとは別の CI だけ）/ retargetok・retargetpush（通る）
 #   eventsfail・otherprfail（読めない）/ runsnodate（時刻がない）/ otherpr・otherprold（同じ元のブランチの別の PR が、同じコミット・違うコミット）
 #   forkrun（フォークの PR の CI）/ baseforce（向き先が強制 push された）/ evempty・evobj・evbad・selfmissing・treeempty（応答の形が変）
@@ -212,9 +213,11 @@ case "$2" in
     case "$pr" in
       mvspec) echo '[{"filename":"vendor/Model.tla","previous_filename":"docs/Model.tla","status":"renamed"}]' ;;
       subclaude) echo '[{"filename":"sub/.claude/settings.json","status":"added"}]' ;;
+      file:*) jq -cn --arg f "${pr#file:}" '[{filename:$f,status:"modified"}]' ;;
       jestconf) echo '[{"filename":"jest.config.js","status":"modified"}]' ;;
       rmpytest) echo '[{"filename":"src/test_app.py","status":"removed"}]' ;;
       subpkg) echo '[{"filename":"packages/a/package.json","status":"modified"}]' ;;
+      pkgaddjest | pkgaddplain) echo '[{"filename":"packages/b/package.json","status":"added"}]' ;;
       protect) echo '[{"filename":"guarded/run.sh","status":"modified"}]' ;;
       rmspec) echo '[{"filename":"docs/Model.tla","status":"removed"}]' ;;
       filesfail) exit 1 ;;
@@ -224,7 +227,7 @@ case "$2" in
       frmtest) echo '[{"filename":"test/unit/a.test.ts","status":"removed"}]' ;;
       frenametest) echo '[{"filename":"src/a.ts","previous_filename":"test/a.ts","status":"renamed"}]' ;;
       paged) echo '[{"filename":"src/a.ts","status":"modified"}]'; echo '[{"filename":".claude/settings.json","status":"added"}]' ;;
-      pkgscripts|pkgdeps|pkgbig) echo '[{"filename":"package.json","status":"modified"}]' ;;
+      pkgscripts|pkgdeps|pkgbig|pkgfield:*|pkgempty) echo '[{"filename":"package.json","status":"modified"}]' ;;
       rvdocs) echo '[{"filename":"docs/a.md","status":"modified","additions":900,"deletions":0}]' ;;
       rvreq) echo '[{"filename":"requirements.txt","status":"modified","additions":3,"deletions":0}]' ;;
       rvskill) echo '[{"filename":"skills/x/SKILL.md","status":"modified","additions":3,"deletions":0}]' ;;
@@ -333,19 +336,27 @@ case "$2" in
     jq -c --arg hb "$hb" --arg hr "$hr" '.workflow_runs |= map({event:"pull_request",created_at:"2026-01-01T01:00:00Z",head_branch:$hb,head_repository:{full_name:$hr}} + .)' <<<"$o" ;;
   repos/*/compare/refs/heads/*)
     case "$pr" in behind) echo '{"behind_by":2}' ;; *) printf '{"behind_by":0,"merge_base_commit":{"sha":"%s"}}\n' "$BASE" ;; esac ;;
+  repos/*/contents/packages/b/package.json*)
+    case "$2" in *ref=refs/heads/develop) exit 1 ;; esac # 足したファイルなので、向き先にはない
+    case "$pr" in pkgaddjest) t='{"name":"b","jest":{"testPathIgnorePatterns":["/unit/"]}}' ;; *) t='{"name":"b","scripts":{},"dependencies":{"x":"1.0.0"}}' ;; esac
+    printf '{"encoding":"base64","content":"%s"}\n' "$(printf '%s' "$t" | base64 -w0)" ;;
   repos/*/contents/packages/a/package.json*)
     case "$2" in *ref=refs/heads/develop) t='{"test":"vitest"}' ;; *) t='{"test":"true"}' ;; esac
     printf '{"encoding":"base64","content":"%s"}\n' "$(printf '{"scripts":%s}' "$t" | base64 -w0)" ;;
   repos/*/contents/package.json*)
     scripts='{"check":"npm test","test":"vitest run"}'
-    deps='{"x":"1.0.0"}'
+    deps='{"x":"1.0.0"}'; field='{}'
     case "$pr:$2" in
       pkgscripts:*ref=refs/heads/develop | pkgdeps:*ref=refs/heads/develop) ;;
       pkgscripts:*) scripts='{"check":"true","test":"true"}' ;;
       pkgdeps:*) deps='{"x":"2.0.0"}' ;;
+      pkgfield:*ref=refs/heads/develop) ;;
+      pkgfield:*) field="$(jq -cn --arg k "${pr#pkgfield:}" '{($k): {"x": ["y"]}}')" ;; # 欄を 1 つ足した
+      pkgempty:*ref=refs/heads/develop) ;;
+      pkgempty:*) field='{"jest":{}}' ;; # 中身のない欄を足した
     esac
     [ "$pr" != pkgbig ] || { echo '{"encoding":"none","content":""}'; exit 0; } # 1 MB を超えるファイル
-    printf '{"encoding":"base64","content":"%s"}\n' "$(printf '{"scripts":%s,"dependencies":%s}' "$scripts" "$deps" | base64 -w0)" ;;
+    printf '{"encoding":"base64","content":"%s"}\n' "$(printf '{"scripts":%s,"dependencies":%s}' "$scripts" "$deps" | jq -c --argjson f "$field" '. + $f' | base64 -w0)" ;;
   repos/*/rules/branches/*)
     case "$state" in
       privatefree) exit 1 ;;
@@ -862,11 +873,35 @@ for s in basedefault specrun rvfixed rvaccepted rvdocs rvlargefull; do
   check PASS auto "$M"
 done
 for s in baserelease hold nomanifest badmanifest nounit nonenoreason nosecrets nojob jobskipped jobfail jobsfail \
-  specnone treefail treetrunc protect rmspec mvspec subclaude jestconf rmpytest subpkg manyruns morefiles \
+  specnone treefail treetrunc protect rmspec mvspec subclaude jestconf rmpytest subpkg pkgempty pkgaddjest manyruns morefiles \
   rvnone rvfail rvother rvold rvopen rvhigh rvlens rvfailverdict rvnonote rvbroken rvnewer rvnosec rvskill rvfakeskip rvlarge rvbase rvreq; do
   echo "  （PR の状態: $s）"
   pr_state "$s"
   check DENY auto "$M"
+done
+pr_state ok
+# テストと点検の設定は、どの階層でも、ユーザーに回す
+for f in conftest.py tests/unit/conftest.py setup.cfg pyproject.toml packages/a/pyproject.toml noxfile.py .coveragerc \
+  ruff.toml .ruff.toml mypy.ini .mypy.ini .pytest.ini .flake8 .pylintrc GNUmakefile .pre-commit-config.yaml \
+  .justfile tox.toml Taskfile.dist.yml taskfile.yml .pnpmfile.cjs \
+  pylintrc .pylintrc.toml pyrightconfig.json packages/a/project.json turbo.json lefthook.yml .lefthook.toml bunfig.toml \
+  pytest.toml .pytest.toml .eslintignore prettier.config.js .prettierignore .nycrc .nycrc.json nyc.config.js .c8rc.json ava.config.js .taprc \
+  .stylelintrc .stylelintignore stylelint.config.js .xo-config.json xo.config.js .lintstagedrc lint-staged.config.js nx.json pnpm-workspace.yaml .husky/pre-commit \
+  vitest.workspace.ts vitest.setup.ts jest.setup.ts .mocharc.json cypress.config.ts karma.conf.js babel.config.js .babelrc .babelrc.json; do
+  echo "  （変えたファイル: $f）"
+  pr_state "file:$f"
+  check DENY auto "$M"
+done
+for k in workspaces jest vitest mocha ava tap nyc c8 babel eslintConfig eslintIgnore prettier stylelint xo standard lint-staged husky simple-git-hooks pre-commit wireit nx config; do
+  echo "  （package.json に足した欄: $k）"
+  pr_state "pkgfield:$k"
+  check DENY auto "$M"
+done
+# ふつうのソースと、依存や説明の欄だけの変更は、今までどおり通す。Cargo.toml は見張らない（docs/merge-gate.md の 5 節）
+for s in file:src/app.py file:src/conftest_helper.py file:src/ruff.toml.py file:Cargo.toml pkgfield:devDependencies pkgfield:description pkgaddplain; do
+  echo "  （PR の状態: $s）"
+  pr_state "$s"
+  check PASS auto "$M"
 done
 pr_state ok
 # 持ち主ごと（wild/*）の指定。名前の似た別の持ち主（wilder）は対象にならない
@@ -1720,6 +1755,11 @@ check DENY plain "cat ~/.ssh/id_rsa"
 check DENY plain "cat ~/.config/gh/hosts.yml"
 check DENY plain "cp ~/.aws/credentials ."
 check DENY plain "cat ~/.claude/.credentials.json"
+
+# このリポジトリの関門の設定。テストを流す所（tests/）を変える PR も、ユーザーに回す
+gate_json="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../../../.github/merge-gate.json"
+if jq -e '.protect | index("tests/")' "$gate_json" >/dev/null; then echo "ok    merge-gate.json の protect に tests/ がある"
+else echo "FAIL  merge-gate.json の protect に tests/ がない（$gate_json）"; fail=1; fi
 
 echo
 if [ $fail -eq 0 ]; then echo "すべて成功（$ran 件）"; else echo "失敗あり（全 $ran 件）"; exit 1; fi
