@@ -35,7 +35,7 @@
 `pull_request` の CI は、PR の中身を向き先と合わせたもので流れる。だから、向き先を変える前の CI の成功は、いまの向き先のテストを通った印にならない（2026-12-31 の再レビューで見つけた穴）。
 
 - ひな形の `ci.yml` は `edited` でも動くので、向き先を変えると CI が流れ直す。題名や本文を変えたときも流れる。
-- フックは、PR の `base_ref_changed`・`automatic_base_change_succeeded` の記録を読み、最後の変更より後に始まった実行だけを数える。前の実行を「Re-run」しても、始まりの時刻は変わらないので数えない。
+- フックは、PR の `base_ref_changed`・`automatic_base_change_succeeded`・`base_ref_force_pushed` の記録を読み、最後の変更より後に始まった実行だけを数える。フォークの PR の実行は、ブランチの名前が同じでも数えない。前の実行を「Re-run」しても、始まりの時刻は変わらないので数えない。
 - `edited` のない、前からの CI を使うリポジトリでは、向き先を変えたらコミットを足して push する。
 - 同じコミットから出した PR がほかにあると、どちらの CI か見分けられないので止める。これも、コミットを足せば通る。
 
@@ -77,10 +77,11 @@
 - `GIT_DIR=` などの環境変数で行き先を変える push（ほかの環境変数が付いた push は確認を出す）
 - 行の継続（`\` と改行）や、`gh pr -R … merge`・`gh pr --squash=true merge` のように途中に挟んだオプションで、検査を抜ける書き方
 - `git push origin tag v1:heads/main` のように、`tag` の後ろの名前に宛先を書く push と、main / develop を指す別名（symbolic-ref）の push
-- push と同じコマンドの中で、ブランチや設定を変えうる git（`switch`・`checkout`・`branch`・`symbolic-ref`・`config`・`rebase`・`stash` など）。フックは、コマンドが動く前の状態で行き先を決めるため。別のコマンドに分ければ通る
-- `gh api` の書き込み。`-iXPUT` のような短いオプションのまとめ書きも読み、読み取りだと言い切れないもの（`gh api "$url"` のように、変数で始まる単語があるもの）は止める
+- push と同じコマンドの中で、ブランチや設定を変えうる git（`switch`・`checkout`・`branch`・`symbolic-ref`・`config`・`rebase`・`stash` など）。フックは、コマンドが動く前の状態で行き先を決めるため。別のコマンドに分ければ通る。一覧を見るだけの形と、`git push && git switch develop` のように push の後ろに順番につないだものは通る
+- 「git push」と書かない push（`git send-pack`・`git-push`・`git subtree push`・`git for-each-repo`）、`gh repo sync`、git / gh のサブコマンドを変数やブレースで書いたもの
+- `gh api` の書き込み。`-iXPUT` のような短いオプションのまとめ書きも読み、読み取りだと言い切れないもの（変数で始まる単語や、引用符で囲んでいない変数があるもの）は止める。変数を使うなら `gh api "repos/$R/pulls"` のように書く
 
-push と一緒に流すと確認が出るもの: 上のほかで、ブランチや設定を変えないと言い切れないコマンド（`npm test && git push` など）、`$(…)`・ヒアドキュメント・ファイルへのリダイレクト。変えないと分かっている一覧は `git_keeps_branch` と `mix_segment` にある。**push だけを単独で流せば、確認は出ない。**
+push と一緒に流すと確認が出るもの: 上のほかで、ブランチや設定を変えないと言い切れないコマンド（`npm test && git push` など）、変数・`$(…)`・ヒアドキュメント・コメント・ファイルへのリダイレクト。変えないと分かっている一覧は `git_keeps_branch` と `mix_segment` にある。**push だけを単独で流せば、確認は出ない。**
 
 ## 4. 許可の画面を減らす方法と、危なくなること
 
@@ -110,7 +111,9 @@ push と一緒に流すと確認が出るもの: 上のほかで、ブランチ�
 - コメントの文と JSON の食い違い（文では重大、JSON では pass）も見分けられない。
 - `REVIEW_PATHS_RE` にない品質の設定（`pyproject.toml`・`Cargo.toml` など）は、変えても止まらない。気になるものは、リポジトリごとに `protect` に書く。
 - 6 つの観点は、同じ AI が見る。同じ見落としをすることがある。
-- フックが見るのは、Claude Code の Bash のコマンド。スクリプトの中に書かれた `gh` は見えない（前からの限界）。
+- フックが見るのは、Claude Code の Bash のコマンド。スクリプトの中に書かれた `gh` は見えない（前からの限界）。コマンドの名前そのものを隠す書き方（`git $'push'`、`G=git; $G push`、シェルの関数、git の alias）も、全部は見つけられない。main / develop を本当に守るのは、GitHub 側の保護（ruleset）。
+- 関門は、確かめた直後に向き先を変えられると気付けない。`--match-head-commit` が守るのは、先頭のコミットだけ。
+- `batch/` 向けのマージは、向き先を変える前の CI でも止めない（`batch/` から develop への PR で、全部の関門を通す）。
 - 本物の守りを GitHub の側にも置きたいときは、公開のリポジトリの ruleset で `ci-ok` を必須のチェックにする（CI だけ。AI レビューは対象外）。
 - 関門の問い合わせは 1 回のマージで 10 回ほど。フックの制限時間（30 秒）を超えると、マージは止まる。
 
