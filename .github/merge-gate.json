@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "protect": [
+    "hooks/",
+    "settings.json",
+    "install.sh",
+    "orca.md",
+    "skills/safety-rules/",
+    "skills/pr-gate/",
+    "skills/new-project/"
+  ],
+  "stages": {
+    "unit": {
+      "jobs": [
+        "unit"
+      ],
+      "run": "bash tests/run-guard-shards.sh 4 && bash tests/test-adhd-hooks.sh"
+    },
+    "integration": {
+      "jobs": [
+        "integration"
+      ],
+      "run": "bash tests/test-ci-template.sh"
+    },
+    "formal": {
+      "jobs": [
+        "formal"
+      ],
+      "run": "bash .github/ci/formal.sh"
+    },
+    "static": {
+      "jobs": [
+        "static"
+      ],
+      "run": "bash .github/ci/static.sh"
+    },
+    "secrets": {
+      "jobs": [
+        "secrets"
+      ],
+      "run": "bash .github/ci/secrets.sh"
+    }
+  }
+}

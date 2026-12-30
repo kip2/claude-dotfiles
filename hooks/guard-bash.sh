@@ -5,8 +5,8 @@
 # あわせて、main / develop への直接の push・commit を止める（ブランチ運用の保護）。
 # push / PR 作成の前には、GitHub 側の保護が有効かを check-remote-protection.sh で確かめる。
 # push・PR 作成・PR のマージの最終判断もここで行う（権限ルールの ask / deny には入れていない）：
-#   - 自動化の対象のリポジトリ（automation-repos.txt）では、作業ブランチの push と PR 作成を確認なしで通し、
-#     条件を満たす develop 向けの PR だけ、Claude のマージを許す
+#   - 自動化の対象のリポジトリ（automation-repos.txt）では、作業ブランチの push・PR 作成・PR へのコメントを確認なしで通し、
+#     マージの関門（テスト・複数の AI レビュー・CI）をすべて通った PR だけ、Claude のマージを許す（merge_gate。docs/merge-gate.md）
 #   - それ以外のリポジトリでは、push と PR 作成は確認を出し、マージは止める
 #   - どのリポジトリでも、向き先が batch/（まとめ用ブランチ）で条件を満たす PR だけ、Claude のマージを許す
 #     （batch_merge_gate。向き先が batch/ の PR は merge_gate より先にこちらで判断する）
@@ -24,6 +24,132 @@ cmd="$(jq -r '.tool_input.command // ""' <<<"$input")"
 raw_cmd="$cmd" # 正規化する前のコマンド（git -C / cd の先のパスを、引用符を考えて読むため）
 cwd="$(jq -r '.cwd // ""' <<<"$input")"
 [ -d "$cwd" ] || cwd="$PWD"
+
+# コマンドを単語に分ける。TOKS に単語、TBAD に「展開できないもの（$ ` ~ を含む）か」、TSTART / TEND に位置（バイト）を入れる。
+# ; & | ( ) と改行は区切り（TOKS はその文字、TBAD は S）にする
+#   T_LIVE : シングルクォートの外に $ か ` がある / 引用符が閉じていない / コメント（#）かヒアドキュメント（<<）がある
+#            （引用符の対応を、この簡単な読み方では確かめきれない印）
+#   T_REDIR: リダイレクトがある / T_GLOB: 引用符の外に { } * ? [ ] がある（展開で別の単語になりうる）
+tokenize() {
+  local LC_ALL=C # 1 バイトずつ見る（区切りはすべて ASCII なので結果は同じ。長いコマンドで文字の位置を数え直す遅さを避ける）
+  local s="$1" i=0 c cur="" has=0 bad=0 q="" st=0
+  local n=${#s}
+  TOKS=(); TBAD=(); TSTART=(); TEND=(); T_LIVE=0; T_REDIR=0; T_GLOB=0
+  while [ "$i" -lt "$n" ]; do
+    c="${s:i:1}"
+    if [ "$q" = "'" ]; then
+      if [ "$c" = "'" ]; then q=""; else cur+="$c"; fi
+    elif [ "$q" = '"' ]; then
+      case "$c" in
+        '"') q="" ;;
+        '\') i=$((i + 1)); cur+="${s:i:1}" ;;
+        '$' | '`') bad=1; T_LIVE=1; cur+="$c" ;;
+        *) cur+="$c" ;;
+      esac
+    else
+      [ "$has" = 1 ] || st=$i
+      case "$c" in
+        "'" | '"') q="$c"; has=1 ;;
+        '\') i=$((i + 1)); [ "${s:i:1}" = $'\n' ] || { cur+="${s:i:1}"; has=1; } ;;
+        ' ' | $'\t')
+          if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); TSTART+=("$st"); TEND+=("$i"); fi
+          cur=""; has=0; bad=0 ;;
+        '&') # 2>&1 や &>x の & は、区切りではなくリダイレクトの一部
+          if [ "${s:i+1:1}" = '>' ] || { [ "$i" -gt 0 ] && [[ "${s:i-1:1}" == [\<\>] ]]; }; then
+            T_REDIR=1; cur+="$c"; has=1
+          else
+            if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); TSTART+=("$st"); TEND+=("$i"); fi
+            cur=""; has=0; bad=0
+            TOKS+=("$c"); TBAD+=(S); TSTART+=("$i"); TEND+=("$((i + 1))")
+          fi ;;
+        $'\n' | ';' | '|' | '(' | ')')
+          if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); TSTART+=("$st"); TEND+=("$i"); fi
+          cur=""; has=0; bad=0
+          TOKS+=("$c"); TBAD+=(S); TSTART+=("$i"); TEND+=("$((i + 1))") ;;
+        '$' | '`') bad=1; T_LIVE=1; cur+="$c"; has=1 ;;
+        '~') [ "$has" = 1 ] || bad=1; cur+="$c"; has=1 ;;
+        '#') [ "$has" = 1 ] || T_LIVE=1; cur+="$c"; has=1 ;;
+        '{' | '}' | '*' | '?' | '[' | ']') T_GLOB=1; cur+="$c"; has=1 ;;
+        '<' | '>') T_REDIR=1; [ "${s:i:2}" != '<<' ] || T_LIVE=1; cur+="$c"; has=1 ;;
+        *) cur+="$c"; has=1 ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  [ -z "$q" ] || T_LIVE=1
+  if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); TSTART+=("$st"); TEND+=("$n"); fi
+}
+
+# 本文・題名・コミットメッセージ・検索する文字列のように、コマンドとして動かない引数の中身を _TEXT_ に置き換える。
+# 「本文に git push と書いただけ」で止まらないようにするため。結果は MASKED に入れる。
+# 伏せるのは、次をすべて満たすときだけ。1 つでも外れたら何も伏せず、今までどおり全部を調べる：
+#   - 変数・コマンド置換・コメント・ヒアドキュメント・かっこ・ワイルドカード・ブレースがなく、引用符が閉じている
+#   - 区切りごとのコマンドが、全部 MASK_CMD_RE（渡された文字を、コマンドとして動かさないもの）にある
+# そのうえで、本文を渡すオプションのすぐ後ろの、空白を含み - で始まらない単語だけを伏せる
+MASK_CMD_RE='^((orca|orca-ide) orchestration|git (add|commit|tag|push|status|log|diff|fetch|-C)|gh (pr|issue|run)|(grep|egrep|fgrep|echo|printf|cd|head|tail|wc|cat|true|sort|uniq|jq)( .*)?)$'
+mask_text() {
+  local LC_ALL=C
+  local i n w kind="" prev="" at_start=1 pos=0 out="" rep
+  MASKED="$raw_cmd"
+  case "$raw_cmd" in *[\'\"]*) ;; *) return 0 ;; esac
+  tokenize "$raw_cmd"
+  [ "$T_LIVE" = 0 ] && [ "$T_GLOB" = 0 ] || return 0
+  n=${#TOKS[@]}
+  for ((i = 0; i < n; i++)); do
+    if [ "${TBAD[i]}" = S ]; then
+      case "${TOKS[i]}" in '(' | ')') return 0 ;; esac
+      at_start=1; continue
+    fi
+    if [ "$at_start" = 1 ]; then
+      at_start=0
+      w="${TOKS[i]}"
+      if [ $((i + 1)) -lt "$n" ] && [ "${TBAD[i + 1]}" != S ]; then w+=" ${TOKS[i + 1]}"; fi
+      [[ "$w" =~ $MASK_CMD_RE ]] || return 0
+    fi
+  done
+  at_start=1
+  for ((i = 0; i < n; i++)); do
+    if [ "${TBAD[i]}" = S ]; then at_start=1; kind=""; continue; fi
+    w="${TOKS[i]}"
+    if [ "$at_start" = 1 ]; then
+      at_start=0; prev=""
+      # git -C <パス> commit の形も、git commit と同じに見る
+      if [ "$w ${TOKS[i + 1]:-}" = 'git -C' ]; then w="git ${TOKS[i + 3]:-}"; else w+=" ${TOKS[i + 1]:-}"; fi
+      case "$w" in
+        'orca orchestration' | 'orca-ide orchestration') kind='^--(body|subject|question|note|spec|title)$' ;;
+        'git commit' | 'git tag') kind='^(-[aqsv]*m|--message)$' ;;
+        'gh pr' | 'gh issue') kind='^(--body|-b|--title|-t)$' ;;
+        'grep '* | 'egrep '* | 'fgrep '*) kind=pattern ;;
+        'echo '* | 'printf '*) kind=all; [ "$T_REDIR" = 0 ] || kind="" ;;
+        *) kind="" ;;
+      esac
+      continue
+    fi
+    rep=""
+    case "$kind" in
+      '') ;;
+      all) case "$w" in -* | */*) ;; *[[:space:]]*) rep=_TEXT_ ;; esac ;;
+      pattern) # 最初の、オプションでない単語（探す文字列）だけ。ファイルの名前は伏せない
+        if ! [[ "$w" =~ ^-[a-zA-Z]+$ ]]; then
+          kind=""
+          case "$w" in -* | */* | *.env*) ;; *[[:space:]]*) rep=_TEXT_ ;; esac
+        elif [[ "$w" == *[efABCmdD]* ]]; then kind=""; fi ;;
+      *)
+        if [[ "$prev" =~ $kind ]]; then
+          case "$w" in -*) ;; *[[:space:]]*) rep=_TEXT_ ;; esac
+        elif [[ "$w" == --*=*[[:space:]]* ]] && [[ "${w%%=*}" =~ $kind ]]; then rep="${w%%=*}=_TEXT_"; fi ;;
+    esac
+    if [ -n "$rep" ]; then
+      out+="${raw_cmd:pos:TSTART[i] - pos}$rep"; pos="${TEND[i]}"; prev=""
+    else
+      prev="$w"
+    fi
+  done
+  MASKED="$out${raw_cmd:pos}"
+}
+
+mask_text
+cmd="${MASKED//\\$'\n'/}" # 行の継続（行末の \ と改行）は、シェルと同じようにつなぐ。1 行ずつ調べて見落とさないため
 
 # 判定の前にコマンドを正規化する（すり抜けへの備え。docs/design.md の 6.11）
 #   flat: 引用符・バックスラッシュとコマンドのパスを取り除く  "gh" / g''h / /usr/bin/gh → gh
@@ -61,6 +187,8 @@ glue_quoted() { # 引用符の中とバックスラッシュの後の空白・�
 flat="$(printf '%s' "$cmd" | tr -d "\"'\\\\" | strip_cmd_paths)"
 cmd2="$(glue_quoted "$cmd" | strip_cmd_paths | strip_git_globals)"
 cmd="$(printf '%s' "$flat" | strip_git_globals)"
+#   cmd3: gh の途中に挟んだ -R / --repo を取り除いたもの  gh pr -R a/b merge → gh pr merge
+cmd3="$(printf '%s' "$cmd" | sed -E -e ':a' -e 's/(^|[;&|(`[:space:]])(gh([[:space:]]+[a-z-]+)?)[[:space:]]+(-R|--repo)([[:space:]]+|=)?[^[:space:];&|]+/\1\2/' -e 'ta')"
 
 FOLDER_MSG='フォルダや複数ファイルの削除はユーザーが行う。消す候補ごとに、ファイル数・サイズ・git で管理しているか・コミットしていない変更があるかを示し、削除コマンドをユーザーに渡すこと'
 
@@ -87,7 +215,7 @@ ask() {
   exit 0
 }
 
-has() { printf '%s' "$cmd" | grep -Eq -- "$1" || printf '%s' "$cmd2" | grep -Eq -- "$1"; }
+has() { printf '%s\n%s\n%s' "$cmd" "$cmd2" "$cmd3" | grep -Eq -- "$1"; }
 check() { if has "$1"; then deny "$2"; fi; }
 check_del() { if has "$1"; then deny "$2。$FOLDER_MSG"; fi; }
 
@@ -163,6 +291,10 @@ check '(^|[;&|(`[:space:]])(GH_CONFIG_DIR|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TO
 check '(^|[;&|(`[:space:]])((ba|z|da)?sh|source|exec|\.)[[:space:]]+([^;&|]*[[:space:]])?[^[:space:];&|]*(github-setup|protect-existing-repos)\.sh' 'GitHub のセットアップスクリプトはユーザーが自分のターミナルで実行する'
 check '(^|[;&|(`])[[:space:]]*[^[:space:];&|]*(github-setup|protect-existing-repos)\.sh' 'GitHub のセットアップスクリプトはユーザーが自分のターミナルで実行する'
 
+check '(^|[;&|(`[:space:]])GH_(REPO|HOST)=' 'gh の相手を環境変数（GH_REPO / GH_HOST）で変えるのは禁止（安全フックが相手を確かめられないため）。-R で書くこと'
+
+check '(^|[;&|(`[:space:]])gh[[:space:]]+([^;&|]*[[:space:]])?pr[[:space:]]+close([[:space:]][^;&|]*)?[[:space:]](--delete-branch|-d)([^[:alnum:]_-]|$)' 'PR を閉じるついでのブランチの削除は禁止'
+
 # gh api の書き込み（GET / HEAD 以外）。-f / -F / --input で値を渡すと、gh は自動で POST にする
 api_seg="$(printf '%s' "$cmd" | grep -Eo '(^|[;&|(`[:space:]])gh[[:space:]]+api([[:space:]][^;&|]*)?' || true)"
 if [ -n "$api_seg" ]; then
@@ -181,9 +313,9 @@ check '(cat|less|more|head|tail|bat|grep|cp|scp|curl|base64|xxd|tar|zip)[[:space
 check '(~|\$HOME)/\.ssh|/\.ssh/id_' 'SSH 鍵へのアクセスは禁止'
 
 # ---- ブランチ運用: main / develop には直接 push・commit・取り込みをしない ----
-PROTECT_MSG='main / develop には直接変更しない。develop から作業ブランチ（feature/〜, fix/〜, docs/〜）を切り、develop への PR を作ること。マージはユーザーが行う（自動化の対象のリポジトリで条件を満たす develop 向けの PR と、条件を満たす batch/ 向けの PR を除く）'
+PROTECT_MSG='main / develop には直接変更しない。develop から作業ブランチ（feature/〜, fix/〜, docs/〜）を切り、develop への PR を作ること。マージはユーザーが行う（自動化の対象のリポジトリでマージの関門を通った PR と、条件を満たす batch/ 向けの PR を除く）'
 
-check 'git[[:space:]]+push[[:space:]]([^;&|]*)([[:space:]:]|refs/heads/)(main|develop)([[:space:]]|$)' "main / develop への push は禁止。$PROTECT_MSG"
+check 'git[[:space:]]+push[[:space:]]([^;&|]*)([[:space:]:]|refs/heads/)(main|develop)([[:space:];&|)`]|$)' "main / develop への push は禁止。$PROTECT_MSG"
 
 # remote が 1 つもないリポジトリ（GitHub に上げない学習用など）では、main / develop への
 # commit と取り込み（merge / cherry-pick / revert / am / rebase）を許す。push は許さない。
@@ -202,9 +334,6 @@ if git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
   branch="$(git -C "$cwd" symbolic-ref --short -q HEAD 2>/dev/null || true)"
 fi
 if [ "$branch" = "main" ] || [ "$branch" = "develop" ]; then
-  if has 'git[[:space:]]+push([[:space:]]|$)'; then
-    deny "いま $branch ブランチにいるため push は禁止。$PROTECT_MSG"
-  fi
   if ! no_remote "$cwd"; then
     if has 'git[[:space:]]+(merge|cherry-pick|revert|am|rebase)([[:space:]]|$)'; then
       deny "いま $branch ブランチにいるため、merge / cherry-pick / revert / am / rebase は禁止。$PROTECT_MSG"
@@ -223,45 +352,6 @@ fi
 # git -C と cd（pushd）で指した場所のブランチを、cwd を起点に解いて確かめる。
 # パスが存在しない・ブランチが読めない・~ や $X が入っていて展開できないときは、安全側に倒して止める。
 TARGET_SUB_RE='^(commit|merge|cherry-pick|revert|am|rebase)$'
-
-# raw_cmd を単語に分ける。TOKS に単語、TBAD に「展開できないもの（$ ` ~ を含む）か」を入れる。
-# ; & | ( ) と改行は区切り（";"、TBAD は S）にする
-tokenize() {
-  local LC_ALL=C # 1 バイトずつ見る（区切りはすべて ASCII なので結果は同じ。長いコマンドで文字の位置を数え直す遅さを避ける）
-  local s="$1" i=0 c cur="" has=0 bad=0 q=""
-  local n=${#s}
-  TOKS=(); TBAD=()
-  while [ "$i" -lt "$n" ]; do
-    c="${s:i:1}"
-    if [ "$q" = "'" ]; then
-      if [ "$c" = "'" ]; then q=""; else cur+="$c"; fi
-    elif [ "$q" = '"' ]; then
-      case "$c" in
-        '"') q="" ;;
-        '\') i=$((i + 1)); cur+="${s:i:1}" ;;
-        '$' | '`') bad=1; cur+="$c" ;;
-        *) cur+="$c" ;;
-      esac
-    else
-      case "$c" in
-        "'" | '"') q="$c"; has=1 ;;
-        '\') i=$((i + 1)); [ "${s:i:1}" = $'\n' ] || { cur+="${s:i:1}"; has=1; } ;;
-        ' ' | $'\t')
-          if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); fi
-          cur=""; has=0; bad=0 ;;
-        $'\n' | ';' | '&' | '|' | '(' | ')')
-          if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); fi
-          cur=""; has=0; bad=0
-          TOKS+=(";"); TBAD+=(S) ;;
-        '$' | '`') bad=1; cur+="$c"; has=1 ;;
-        '~') [ "$has" = 1 ] || bad=1; cur+="$c"; has=1 ;;
-        *) cur+="$c"; has=1 ;;
-      esac
-    fi
-    i=$((i + 1))
-  done
-  if [ "$has" = 1 ]; then TOKS+=("$cur"); TBAD+=("$bad"); fi
-}
 
 # 相対パスを基準のフォルダから解く
 resolve_dir() { case "$2" in /*) printf '%s' "$2" ;; *) printf '%s/%s' "$1" "$2" ;; esac; }
@@ -296,9 +386,16 @@ guard_target() {
 
 # 1 つの区切り（; && など）の中の単語を見る。cd なら今いる場所を動かし、git なら行き先を確かめる
 TGT_DIR="$cwd"; TGT_BAD=0; TGT_MOVED=0
+# 見つけた git push と gh pr の行き先。CD_COUNT は cd の回数、SEP_LOOSE は && のほかの区切りが前にある印。
+# 「cd <パス> && … && git push」のほかは、cd が効いたかどうかを言い切れないので EXACT=0 にし、cwd と cd の先の両方で判断する
+CD_COUNT=0; CD_FIRST=0; SEG_NO=0; SEP_LOOSE=0
+PU_DIR=(); PU_BAD=(); PU_EXACT=(); PU_ODD=(); PU_ARGS=()
+GH_SUB=(); GH_DIR=(); GH_EXACT=()
+seg_exact() { [ "$CD_COUNT" -eq 0 ] || { [ "$CD_COUNT" -eq 1 ] && [ "$CD_FIRST" = 1 ] && [ "$SEP_LOOSE" = 0 ]; }; }
 check_segment() {
+  SEG_NO=$((SEG_NO + 1))
   local -a w=("${SEG_W[@]}") f=("${SEG_F[@]}")
-  local n=${#w[@]} k=0 base d u moved sub
+  local n=${#w[@]} k=0 base d u moved sub odd=0 exact args
   # 前に付く VAR=x や command / env などは読み飛ばす
   while [ "$k" -lt "$n" ]; do
     case "${w[k]}" in
@@ -309,40 +406,62 @@ check_segment() {
   [ "$k" -lt "$n" ] || return 0
   base="${w[k]##*/}"
   case "$base" in
+    popd) CD_COUNT=$((CD_COUNT + 1)); TGT_MOVED=1; TGT_BAD=1; TGT_SHOWN=popd ;;
     cd | pushd)
+      CD_COUNT=$((CD_COUNT + 1)); [ "$SEG_NO" -ne 1 ] || CD_FIRST=1
+      # 前に ! や env などがある・引数が 2 つ以上ある・.. を含む：cd の成否や先を言い切れない
+      if [ "$k" -ne 0 ] || [ "$n" -gt 2 ]; then SEP_LOOSE=1; fi
+      case "${w[k + 1]:-}" in *..*) SEP_LOOSE=1 ;; esac
       k=$((k + 1))
       while [ "$k" -lt "$n" ] && [[ "${w[k]}" =~ ^-[LPe@]+$ ]]; do k=$((k + 1)); done
       TGT_MOVED=1
       if [ "$k" -ge "$n" ]; then TGT_DIR="${HOME:-/}"; TGT_BAD=0; return 0; fi
       if [ "${f[k]}" = 1 ] || [ "${w[k]}" = "-" ]; then TGT_BAD=1; TGT_SHOWN="${w[k]}"; return 0; fi
       case "${w[k]}" in /*) TGT_BAD=0 ;; esac
-      TGT_DIR="$(resolve_dir "$TGT_DIR" "${w[k]}")"; TGT_SHOWN="${w[k]}"
+      # cd はリンクを解かずに .. をたどる（git -C は解いてからたどる）ので、文字の上で先に解いておく
+      TGT_DIR="$(realpath -ms -- "$(resolve_dir "$TGT_DIR" "${w[k]}")")"; TGT_SHOWN="${w[k]}"
       ;;
     git)
       d="$TGT_DIR"; u="$TGT_BAD"; moved="$TGT_MOVED"; shown="${TGT_SHOWN:-$d}"; sub=""
+      if seg_exact; then exact=1; else exact=0; fi
       k=$((k + 1))
       while [ "$k" -lt "$n" ]; do
         case "${w[k]}" in
           -C)
             k=$((k + 1)); moved=1; shown="${w[k]:-}"
             if [ "${f[k]:-0}" = 1 ]; then u=1; else
-              case "${w[k]:-}" in /*) u=0 ;; esac
+              case "${w[k]:-}" in /*) u=0; exact=1 ;; esac
               d="$(resolve_dir "$d" "${w[k]:-}")"
             fi ;;
           -C?*)
             moved=1; shown="${w[k]#-C}"
             if [ "${f[k]}" = 1 ]; then u=1; else
-              case "$shown" in /*) u=0 ;; esac
+              case "$shown" in /*) u=0; exact=1 ;; esac
               d="$(resolve_dir "$d" "$shown")"
             fi ;;
-          -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix) k=$((k + 1)) ;;
-          -*) ;;
-          *) sub="${w[k]}"; break ;;
+          -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix) k=$((k + 1)); odd=1 ;;
+          --no-pager | -P | -p | --paginate) ;;
+          -*) odd=1 ;;
+          *) sub="${w[k]%%[<>]*}"; break ;; # push>x のように、くっついたリダイレクトを除く
         esac
         k=$((k + 1))
       done
       if [ "$moved" = 1 ] && [[ "$sub" =~ $TARGET_SUB_RE ]]; then
         guard_target "$d" "$u" "$sub" "$shown"
+      fi
+      if [ "$sub" = push ]; then
+        args=""
+        for ((k = k + 1; k < n; k++)); do
+          [ "${f[k]}" != 1 ] || odd=1
+          args+="${w[k]}"$'\x1f'
+        done
+        PU_DIR+=("$d"); PU_BAD+=("$u"); PU_EXACT+=("$exact"); PU_ODD+=("$odd"); PU_ARGS+=("$args")
+      fi
+      ;;
+    gh)
+      if [ "${w[k + 1]:-}" = pr ]; then
+        if seg_exact && [ "$TGT_BAD" = 0 ]; then exact=1; else exact=0; fi
+        GH_SUB+=("${w[k + 2]:-}"); GH_DIR+=("$TGT_DIR"); GH_EXACT+=("$exact")
       fi
       ;;
   esac
@@ -350,13 +469,19 @@ check_segment() {
 
 # 引用符で囲んだ空白入りのパス（git -C "/a b" commit）は正規化した cmd では読めないので、
 # git を含むコマンドはすべて単語に分けて調べる
-if printf '%s' "$flat" | grep -Eq '(^|[^[:alnum:]_.-])git([^[:alnum:]_.-]|$)'; then
+if printf '%s' "$flat" | grep -Eq '(^|[^[:alnum:]_.-])(git|gh)([^[:alnum:]_.-]|$)'; then
   tokenize "$raw_cmd"
   SEG_W=(); SEG_F=(); TGT_SHOWN=""
   for idx in "${!TOKS[@]}"; do
     if [ "${TBAD[idx]}" = S ]; then
       [ "${#SEG_W[@]}" -eq 0 ] || check_segment
       SEG_W=(); SEG_F=()
+      # && だけは「前が成功したら」。ほかの区切り（; | & || 改行 かっこ）は、cd が失敗しても・別のシェルでも、後ろが動く
+      if ! { [ "${TOKS[idx]}" = '&' ] \
+        && { { [ "${TOKS[idx + 1]:-}" = '&' ] && [ "${TSTART[idx + 1]:-}" = "${TEND[idx]}" ]; } \
+          || { [ "$idx" -gt 0 ] && [ "${TOKS[idx - 1]}" = '&' ] && [ "${TBAD[idx - 1]}" = S ] && [ "${TEND[idx - 1]}" = "${TSTART[idx]}" ]; }; }; }; then
+        SEP_LOOSE=1
+      fi
     else
       SEG_W+=("${TOKS[idx]}"); SEG_F+=("${TBAD[idx]}")
     fi
@@ -829,146 +954,340 @@ fi
 PROTECT_HOWTO='ユーザーに次を頼むこと：GitHub の Settings → Rules → Rulesets で、main と develop に「Restrict deletions」「Require a pull request before merging」「Block force pushes」をかけ、Enforcement を Active、Bypass list を空にする（.github/rulesets/protect-main-develop.json を「Import a ruleset」で読み込める）'
 checker="$(dirname "${BASH_SOURCE[0]}")/check-remote-protection.sh"
 
+JD="$cwd"    # push・PR の行き先のフォルダ（git -C / cd の先）
+ASK_LATER="" # 確認を出す理由。止めるべきものが後ろにないかを全部見てから出す
+ask_later() { [ -n "$ASK_LATER" ] || ASK_LATER="$1"; }
 protect_check() { # protect_check <push|pr> [リモート名 | URL | owner/repo] [auto]
   local out rc
   [ -f "$checker" ] || deny "GitHub 側の保護を確認できないため止めた（$checker がない）。ユーザーに状況を伝え、どうするか聞くこと"
-  out="$(bash "$checker" "$cwd" "$1" "${2:-}")"
+  out="$(bash "$checker" "$JD" "$1" "${2:-}")"
   rc=$?
   case $rc in
     0) ;;
     1) deny "GitHub 側の保護が足りないため止めた：$out。$PROTECT_HOWTO" ;;
     # 自動化の対象（auto）は、Private で GitHub 側の保護がないことを承知で一覧に入れているので、確認を出さない
-    3) [ "${3:-}" = auto ] || ask "$out。GitHub 側では止まらないので、push 先・PR の向き先が main / develop でないことを確かめてから許可すること" ;;
+    3) [ "${3:-}" = auto ] || ask_later "$out。GitHub 側では止まらないので、push 先・PR の向き先が main / develop でないことを確かめてから許可すること" ;;
     *) deny "GitHub 側の保護を確認できないため止めた：${out:-原因不明}。ユーザーに状況を伝え、どうするか聞くこと" ;;
   esac
 }
 
 # ---- 自動化の対象リポジトリ ----
-# automation-repos.txt（このフックと同じフォルダ。1 行に owner/repo。# から後と空行は無視。大文字・小文字は区別しない）
+# automation-repos.txt（このフックと同じフォルダ。1 行に owner/repo か owner/*。# から後と空行は無視。大文字・小文字は区別しない）
 # に書いたリポジトリだけが対象。一覧の編集は権限ルール（ask の Edit(~/.claude/hooks/**)）で確認が出るので、
 # Claude が勝手に対象を増やせない。
 AUTOMATION_LIST="$(dirname "${BASH_SOURCE[0]}")/automation-repos.txt"
-WORK_BRANCH_RE='^(feature|fix|docs)/[A-Za-z0-9._/-]+$'
-MERGE_MSG='PR のマージはユーザーが行う。Claude がマージできるのは、自動化の対象のリポジトリで条件を満たす develop 向けの PR と、条件を満たす batch/ 向けの PR だけ'
+REVIEW_GATE_JQ="$(dirname "${BASH_SOURCE[0]}")/review-gate.jq"
+WORK_BRANCH_RE='^(feature|fix|docs|chore|refactor|test|ci|batch)/[A-Za-z0-9._/-]+$'
+MERGE_MSG='Claude が PR をマージできるのは、自動化の対象のリポジトリで、マージの関門（テスト・複数の AI レビュー・CI）をすべて通ったときだけ（docs/merge-gate.md）。通らないものはユーザーがマージする'
 # マージにユーザーの確認が要るファイル：CI・安全設定と、品質チェックの設定（どれも CI を甘くできる）
-REVIEW_PATHS_RE='^(\.github|\.claude|\.githooks)/|^CLAUDE\.md$|(^|/)(eslint\.config\.[^/]+|tsconfig[^/]*\.json|vitest\.config\.[^/]+|playwright\.config\.[^/]+|\.prettierrc[^/]*)$'
-# ここにあるファイルを消す（外へ移す）PR も、ユーザーの確認が要る
-TEST_DIRS_RE='^(test|tests|e2e)/'
+# リポジトリごとの追加は、.github/merge-gate.json の protect に書く
+REVIEW_PATHS_RE='^(\.github|\.githooks)/|(^|/)\.claude/|(^|/)(CLAUDE\.md|AGENTS\.md|\.mcp\.json|\.npmrc|[Mm]akefile|[Jj]ustfile|Taskfile\.ya?ml|vite\.config\.[^/]+|jest\.config\.[^/]+|\.eslintrc[^/]*|biome\.jsonc?|pytest\.ini|tox\.ini|\.shellcheckrc|eslint\.config\.[^/]+|tsconfig[^/]*\.json|vitest\.config\.[^/]+|playwright\.config\.[^/]+|\.prettierrc[^/]*|\.gitleaks\.toml|\.gitleaksignore|\.gitattributes)$'
+# 形式検証の仕様のファイル。あるのに、流すジョブが書かれていなければマージさせない
+SPEC_FILES_RE='\.(tla|als|dfy|qnt|pml|smv|prism|fizz)$'
+# ここにあるファイルを消す（外へ移す）PR も、ユーザーの確認が要る（仕様を消せば、流さずに済んでしまうため、仕様も含める）
+TEST_DIRS_RE='(^|/)(test|tests|e2e|spec|specs|__tests__)/|[._-](test|spec)\.[^/]+$|(^|/)test_[^/]+$|Tests?\.[a-z]+$|\.(tla|als|dfy|qnt|pml|smv|prism|fizz|cfg)$'
 
 in_automation_list() { # in_automation_list <owner/repo>
   [ -n "$1" ] && [ -f "$AUTOMATION_LIST" ] || return 1
-  sed -e 's/#.*//' -e 's/[[:space:]]//g' "$AUTOMATION_LIST" | grep -v '^$' | grep -qixF -- "$1"
+  sed -e 's/#.*//' -e 's/[[:space:]]//g' "$AUTOMATION_LIST" | grep -v '^$' | grep -qixF -e "$1" -e "${1%%/*}/*"
+}
+
+# 作業ブランチの名前か。決まった接頭辞のほかに、「リポジトリの持ち主の名前/〜」（Orca が付ける名前）も作業ブランチとみなす
+is_work_branch() { # is_work_branch <ブランチ> <owner/repo>
+  [[ "$1" =~ $WORK_BRANCH_RE ]] && return 0
+  [[ "$1" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+  local owner="${2%%/*}"
+  case "${1,,}" in "${owner,,}"/?*) return 0 ;; esac
+  return 1
 }
 
 # push / PR の相手のリポジトリ（owner/repo）を、保護の確認と同じ決め方で出す。分からなければ空
 target_repo() { # target_repo <push|pr> [リモート名 | URL | owner/repo]
   local out
   [ -f "$checker" ] || return 0
-  if out="$(bash "$checker" "$cwd" "$1" "${2:-}" --repo-only 2>/dev/null)"; then printf '%s' "$out"; fi
+  if out="$(bash "$checker" "$JD" "$1" "${2:-}" --repo-only 2>/dev/null)"; then printf '%s' "$out"; fi
 }
 
-# git push：自動化の対象で、今の作業ブランチを同じ名前で push する形だけ確認なしで通す
-#   通す形: git push / git push [-u | --set-upstream] <リモート> [<今のブランチ名>]
-is_auto_push() { # is_auto_push <owner/repo>
-  local w remote_seen=0 ref_seen=0
-  in_automation_list "$1" || return 1
-  [[ "$branch" =~ $WORK_BRANCH_RE ]] || return 1
-  # git push は 1 回だけ。git の全体オプション（-C など）を付けた形は対象外（どこで動くかを確かめられないため）
-  [ "$(printf '%s' "$cmd" | grep -Eo 'git[[:space:]]+push([[:space:]]|$)' | wc -l)" -eq 1 ] || return 1
-  printf '%s' "$flat" | grep -Eq '(^|[;&|(`[:space:]])git[[:space:]]+push([[:space:];&|)`]|$)' || return 1
-  for w in "${words[@]:2}"; do
-    case "$w" in
-      -u | --set-upstream) ;;
-      -*) return 1 ;;
-      *)
-        if [ "$remote_seen" -eq 0 ]; then
-          remote_seen=1
-        elif [ "$ref_seen" -eq 0 ] && [ "$w" = "$branch" ]; then
-          ref_seen=1
-        else
-          return 1
-        fi
-        ;;
+# 確認なしで通す（permissionDecision=allow）。確認の画面も auto mode の判定も飛ばすので、
+# コマンド全体が決まった形 1 つだけのとき（simple_cmd）にしか使わない。deny / ask の権限ルールは、これより優先される
+allow() {
+  jq -n --arg r "安全フックが確認済み: $1" '{
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "allow",
+      permissionDecisionReason: $r
+    }
+  }'
+  exit 0
+}
+# つなぎ・置き換え・リダイレクト・変数・改行・サンドボックスを外す指定のない、1 つのコマンドか
+simple_cmd() {
+  case "$raw_cmd" in *[$'\n\r;&|<>`$(){}\\']*) return 1 ;; esac
+  [ "$(jq -r '.tool_input.dangerouslyDisableSandbox // false' <<<"$input")" = false ]
+}
+
+# gh pr create / comment / edit / ready の引数が、決まったものだけか。
+# 本文をファイルから渡すときは、そのファイルがこのリポジトリか一時フォルダの中で、秘密のファイルの名前でないことも見る
+# （Public の PR に、手元のファイルの中身を確認なしで載せてしまわないため）
+pr_args_ok() { # pr_args_ok <create|comment|edit|ready>
+  local i=3 w v f top; local -a t
+  tokenize "$raw_cmd"
+  t=("${TOKS[@]}")
+  [ "${t[0]:-} ${t[1]:-} ${t[2]:-}" = "gh pr $1" ] || return 1
+  top="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  while [ "$i" -lt "${#t[@]}" ]; do
+    w="${t[i]}"; v="${t[i + 1]:-}"
+    case "$1:$w" in
+      *:--body-file | *:-F | *:--body-file=*)
+        case "$w" in *=*) v="${w#*=}" ;; *) i=$((i + 1)) ;; esac
+        case "$v" in /*) f="$v" ;; *) f="$cwd/$v" ;; esac
+        f="$(realpath -e -- "$f" 2>/dev/null)" && [ -f "$f" ] || return 1
+        case "$f" in *.md | *.txt) ;; *) return 1 ;; esac
+        case "$f" in
+          */.git/*) return 1 ;;
+          "$top"/*) if git -C "$top" check-ignore -q -- "$f"; then return 1; fi ;;
+          /tmp/*) ;;
+          *) return 1 ;;
+        esac ;;
+      create:--base | create:-B | create:--head | create:-H | create:--title | create:-t | create:--body | create:-b) i=$((i + 1)) ;;
+      create:--base=* | create:--head=* | create:--title=* | create:--body=*) ;;
+      create:--fill | create:--fill-first | create:--fill-verbose | create:--draft | create:-d) ;;
+      comment:--body | comment:-b | edit:--body | edit:-b | edit:--title | edit:-t) i=$((i + 1)) ;;
+      comment:--body=* | edit:--body=* | edit:--title=*) ;;
+      ready:--undo) ;;
+      comment:* | edit:* | ready:*) [[ "$w" =~ ^[0-9]+$ ]] || return 1 ;;
+      *) return 1 ;;
     esac
+    i=$((i + 1))
   done
 }
 
-# gh pr create：自動化の対象で、向き先（--base / -B）に develop か main を明示した形だけ確認なしで通す
+# git push の判断。行き先のフォルダ（$1）・コマンドに変わった形があるか（$2）・引数（PA）で決める
+#   - どのリポジトリでも: main / develop へ入る push と、リモートのブランチ・タグを消す push は止める
+#   - 自動化の対象: main / develop のほかのブランチとタグへの、ふつうの push は確認なし（GitHub 側の保護がない非公開リポジトリでも）
+#   - 対象外: 保護を確かめて、確認を出す
+PUSH_NOW_MSG='確認なしで通すのは、main / develop のほかのブランチかタグを、名前を書いて（または今の作業ブランチのまま）ふつうに push する形だけ。push 先とブランチが正しいかを確かめてから許可すること'
+judge_push() {
+  local d="$1" odd="$2" remote="" pd br repo auto=0 tags=0 tagword=0 w i dst def x; local -a refs=()
+  JD="$d"
+  br="$(git -C "$d" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  for ((i = 0; i < ${#PA[@]}; i++)); do
+    w="${PA[i]}"
+    case "$w" in
+      --tags) tags=1 ;;
+      -u | --set-upstream | --follow-tags | --atomic | --porcelain | --progress | --no-progress | -v | --verbose | -q | --quiet | -n | --dry-run) ;;
+      --d* | --m* | --pru* | -d* | -[!-]*d*) [ "$w" = --dry-run ] || deny "リモートのブランチ・タグの削除（git push $w）は禁止。$FOLDER_MSG" ;;
+      --f*) deny "強制 push（git push $w）は禁止" ;;
+      --a* | --b*) deny "全部のブランチの push（git push $w）は、main / develop を含むので禁止。$PROTECT_MSG" ;;
+      -*) odd=1 ;;
+      '2>&1' | '>&2' | '>/dev/null' | '2>/dev/null' | '&>/dev/null') ;;
+      *[\<\>]*) odd=1 ;; # ほかのリダイレクト。行き先のファイルまでは見ない
+      *) if [ -z "$remote" ]; then remote="$w"; else refs+=("$w"); fi ;;
+    esac
+  done
+  repo="$(target_repo push "$remote")"
+  if in_automation_list "$repo"; then auto=1; fi
+  if [ "$br" = main ] || [ "$br" = develop ]; then
+    if [ "$auto" = 0 ] || { [ "${#refs[@]}" -eq 0 ] && [ "$tags" = 0 ]; }; then
+      deny "$d は $br ブランチのため push は禁止。$PROTECT_MSG"
+    fi
+  fi
+  def="$(git -C "$d" symbolic-ref --short -q "refs/remotes/${remote:-origin}/HEAD" 2>/dev/null || true)"; def="${def#*/}"
+  pd="$(git -C "$d" config --get push.default 2>/dev/null || true)"
+  case "$pd" in '' | simple | current | upstream | tracking | nothing) ;; *) odd=1 ;; esac
+  # 決まった文字だけの名前のほかは、展開や git の特別な書き方で別の意味になりうるので、確認に回す
+  [ -z "$remote" ] || [[ "$remote" =~ ^[A-Za-z0-9._/:@-]+$ ]] || odd=1
+  for w in "${refs[@]}"; do
+    case "$w" in
+      tag) tagword=1; continue ;;
+      +*) deny "強制 push（$w）は禁止" ;;
+      :*) deny "リモートのブランチ・タグの削除（git push … $w）は禁止。$FOLDER_MSG" ;;
+    esac
+    if ! [[ "$w" =~ ^[A-Za-z0-9._/@-]+(:[A-Za-z0-9._/@-]+)?$ ]] || [[ "$w" == *..* ]]; then odd=1; continue; fi
+    dst="${w##*:}"
+    if [ "$dst" = HEAD ] || [ "$dst" = @ ]; then dst="$br"; [ -n "$br" ] || odd=1; fi
+    if [ "$tagword" = 0 ]; then
+      case "$dst" in
+        refs/heads/*) dst="${dst#refs/heads/}" ;;
+        heads/*) dst="${dst#heads/}" ;;
+        refs/tags/* | tags/*) continue ;;
+        refs/* | remotes/*) odd=1 ;;
+      esac
+      # push.default が upstream なら、: のない名前も、設定された upstream の名前へ行く
+      case "$w:$pd" in
+        *:*:*) ;;
+        *:upstream | *:tracking)
+          x="$(git -C "$d" config --get "branch.$dst.merge" 2>/dev/null || true)"; x="${x#refs/heads/}"
+          if [ -n "$x" ] && [ "$x" != "$dst" ]; then odd=1; dst="$x"; fi ;;
+      esac
+      case "$dst" in
+        main | develop) deny "main / develop への push は禁止。$PROTECT_MSG" ;;
+        master | "$def") [ -z "$dst" ] || odd=1 ;; # 既定のブランチ
+      esac
+    fi
+    tagword=0
+  done
+  # 名前を書かない push は、git の設定しだいで別の名前へ行く。行き先を git に聞く
+  if [ "${#refs[@]}" -eq 0 ] && [ "$tags" = 0 ]; then
+    x="$(git -C "$d" rev-parse --abbrev-ref '@{push}' 2>/dev/null || true)"; x="${x#*/}"
+    case "$x" in main | develop) deny "いまの設定では、名前を書かない push が $x へ行くため止めた。$PROTECT_MSG" ;; esac
+    case "$pd" in upstream | tracking)
+      x="$(git -C "$d" config --get "branch.$br.merge" 2>/dev/null || true)"; x="${x#refs/heads/}"
+      case "$x" in main | develop) deny "いまの設定では、名前を書かない push が $x へ行くため止めた。$PROTECT_MSG" ;; "$br") ;; *) odd=1 ;; esac ;;
+    esac
+    if [ -z "$br" ] || [ "$br" = master ] || [ "$br" = "$def" ]; then odd=1; fi
+  fi
+  if [ -n "$(git -C "$d" config --get-regexp '^remote\..*\.(push|mirror)$' 2>/dev/null || true)" ]; then odd=1; fi
+
+  if [ "$auto" = 1 ]; then
+    protect_check push "$remote" auto
+    [ "$odd" = 0 ] || ask_later "自動化の対象のリポジトリ（$repo）だが、$PUSH_NOW_MSG"
+  else
+    protect_check push "$remote"
+    ask_later "git push の前の確認（自動化の対象外のリポジトリ）。push 先とブランチが正しいかを確かめてから許可すること"
+  fi
+}
+
+# gh pr create：自動化の対象で、向き先（--base / -B）に develop・main・batch/〜 を明示した形だけ確認なしで通す
 is_auto_pr_create() { # is_auto_pr_create <owner/repo>
   local seg
+  # 向き先が 2 つ書かれていると、後ろが効く
+  [ "$(printf '%s' "$cmd" | grep -Eo -- '[[:space:]](--base|-B)' | wc -l)" -eq 1 ] || return 1
   in_automation_list "$1" || return 1
   seg="$(printf '%s' "$cmd" | grep -Eo '(^|[;&|(`[:space:]])gh[[:space:]]+pr[[:space:]]+create([^;&|]*)')" || return 1
   [ "$(printf '%s\n' "$seg" | wc -l)" -eq 1 ] || return 1
-  printf '%s' "$seg" | grep -Eq -- '[[:space:]](--base|-B)([[:space:]]+|=)(develop|main)([[:space:]]|$)'
+  printf '%s' "$seg" | grep -Eq -- '[[:space:]](--base|-B)([[:space:]]+|=)(develop|main|batch/[A-Za-z0-9._/-]+)([[:space:]]|$)'
 }
 
 gh_get() { timeout 8 gh api "$@" 2>/dev/null; } # GitHub への問い合わせ（読み取りだけ）
 
 # package.json の scripts（キーを並べ替えた JSON）。ref はコミットかブランチ
-pkg_scripts() { # pkg_scripts <owner/repo> <ref>
-  gh_get "repos/$1/contents/package.json?ref=$2" | jq -r '.content' | base64 -d | jq -cS '.scripts // {}'
+pkg_scripts() { # pkg_scripts <owner/repo> <ref> <パス>
+  gh_get "repos/$1/contents/$3?ref=$2" | jq -r '.content' | base64 -d | jq -cS '.scripts // {}'
 }
 
-# gh pr merge：自動化の対象で、次をすべて満たすときだけ通す。1 つでも満たさない・確かめられないときは止める
-#   1. 形が「gh pr merge <番号> --squash --delete-branch --match-head-commit <40 桁の SHA>」だけ
-#   2. 向き先が develop。元は同じリポジトリの作業ブランチ（feature/・fix/・docs/）。開いていて、下書きでない
+# gh pr merge：マージの関門。自動化の対象で、次をすべて満たすときだけ通す。1 つでも満たさない・確かめられないときは止める
+#   1. 形が「gh pr merge <番号> (--squash|--merge) [--delete-branch] --match-head-commit <40 桁の SHA>」だけ
+#   2. 向き先が develop か、リポジトリの既定のブランチ。元は同じリポジトリの作業ブランチ。開いていて、下書きでなく、hold のラベルがない
+#      （develop が既定のリポジトリの main 向け = リリースは、ユーザーがマージする）
 #   3. PR の先頭のコミットが指定の SHA と同じ（確かめたあとの push を取り込まない）
-#   4. その SHA の GitHub Actions の実行が 1 つ以上あり、全部が完了・成功（skipped と neutral は可）
-#   5. develop より遅れていない（develop の最新を含む）
-#   6. ユーザーが見るファイル（REVIEW_PATHS_RE、テストの削除、package.json の scripts）を変えていない
+#   4. CI: その SHA の GitHub Actions の実行が 1 つ以上あり、全部が完了・成功（skipped と neutral は可）
+#   5. 向き先より遅れていない（向き先の最新を含む）
+#   6. ユーザーが見るファイル（REVIEW_PATHS_RE、merge-gate.json の protect、テストと仕様の削除、package.json の scripts）を変えていない
+#   7. テスト: 向き先のブランチの .github/merge-gate.json に書かれた、単体・結合・形式検証・静的な点検・秘密の検査の
+#      ジョブが、全部成功している（skipped は不可）。仕様のファイルがあるのに、形式検証を「なし」にはできない
+#   8. AI レビュー: リポジトリの持ち主が書いた、その SHA のレビュー結果のコメントがあり、観点がそろい、重大な指摘が残っていない（review-gate.jq）
 merge_gate() {
-  local repo n sha pr runs cmp files reason bad head_scripts base_scripts
-  local re='^[[:space:]]*gh[[:space:]]+pr[[:space:]]+merge[[:space:]]+([0-9]+)[[:space:]]+--squash[[:space:]]+--delete-branch[[:space:]]+--match-head-commit[[:space:]]+([0-9a-f]{40})[[:space:]]*$'
+  local repo n sha pr base runs cmp files reason bad head_scripts base_scripts manifest jobs id tree specs review
+  local re='^[[:blank:]]*gh[[:blank:]]+pr[[:blank:]]+merge[[:blank:]]+([0-9]+)[[:blank:]]+--(squash|merge)([[:blank:]]+--delete-branch)?[[:blank:]]+--match-head-commit[[:blank:]]+([0-9a-f]{40})[[:blank:]]*$'
 
   repo="$(target_repo pr "")"
   in_automation_list "$repo" || deny "$MERGE_MSG（このリポジトリでは gh pr merge は禁止）"
-  [[ "$flat" =~ $re ]] \
-    || deny "gh pr merge は「gh pr merge <番号> --squash --delete-branch --match-head-commit <40 桁の SHA>」の形だけ使える（ほかのコマンドとつながない。--admin・--auto・-R は使わない）"
+  [[ "${raw_cmd#/usr/bin/}" =~ $re ]] \
+    || deny "gh pr merge は「gh pr merge <番号> --squash（か --merge） [--delete-branch] --match-head-commit <40 桁の SHA>」の形だけ使える（ほかのコマンドとつながない。--admin・--auto・-R は使わない）"
   n="${BASH_REMATCH[1]}"
-  sha="${BASH_REMATCH[2]}"
+  sha="${BASH_REMATCH[4]}"
 
   pr="$(gh_get "repos/$repo/pulls/$n")" || deny "PR #$n の情報を GitHub から読めないため止めた。$MERGE_MSG"
   reason="$(jq -r --arg repo "$repo" --arg sha "$sha" '
     if .state != "open" then "PR が開いていない"
     elif .draft then "PR が下書き"
-    elif .base.ref != "develop" then "向き先が develop ではない（\(.base.ref)）"
-    elif (.head.ref | test("^(feature|fix|docs)/") | not) then "元のブランチが feature/・fix/・docs/ ではない（\(.head.ref)）"
+    elif any(.labels[]?; .name == "hold") then "hold のラベルが付いている（ユーザーが止めている）"
+    elif (.base.ref | type) != "string" or (.base.ref | test("^[A-Za-z0-9._/-]+$") | not) then "向き先が読めない"
+    elif .base.ref != "develop" and .base.ref != .base.repo.default_branch then "向き先が develop でも、既定のブランチでもない（\(.base.ref)）"
     elif ((.head.repo.full_name // "") | ascii_downcase) != ($repo | ascii_downcase) then "ほかのリポジトリ（フォーク）からの PR"
     elif .head.sha != $sha then "PR の先頭のコミットが指定の SHA と違う（先頭は \(.head.sha)）"
     else "" end' <<<"$pr" 2>/dev/null)" || deny "PR #$n の情報が読めないため止めた。$MERGE_MSG"
   [ -z "$reason" ] || deny "PR #$n はマージできない：$reason。$MERGE_MSG"
+  base="$(jq -r '.base.ref' <<<"$pr")"
+  is_work_branch "$(jq -r '.head.ref // ""' <<<"$pr")" "$repo" \
+    || deny "PR #$n はマージできない：元が作業ブランチ（feature/・fix/・docs/ など）ではない。$MERGE_MSG"
 
   runs="$(gh_get "repos/$repo/actions/runs?head_sha=$sha&per_page=100")" \
     || deny "PR #$n の CI の結果を GitHub から読めないため止めた（gh のトークンに Actions の読み取りがあるか確かめる）"
   reason="$(jq -r '
     (.workflow_runs // []) as $r
     | if ($r | length) == 0 then "この SHA の CI（GitHub Actions）の実行が見つからない"
+      elif (.total_count // ($r | length)) != ($r | length) then "CI の実行が多すぎて、全部は確かめられない"
       elif any($r[]; .status != "completed") then "CI がまだ終わっていない"
       elif any($r[]; (.conclusion // "") as $c | ($c == "success" or $c == "skipped" or $c == "neutral") | not) then "CI が成功していない"
       elif ([$r[] | select(.conclusion == "success")] | length) == 0 then "成功した CI がない"
       else "" end' <<<"$runs" 2>/dev/null)" || deny "PR #$n の CI の結果が読めないため止めた"
   [ -z "$reason" ] || deny "PR #$n はマージできない：$reason"
 
-  cmp="$(gh_get "repos/$repo/compare/develop...$sha")" || deny "PR #$n と develop の比較を GitHub から読めないため止めた"
-  reason="$(jq -r '.behind_by // "?"' <<<"$cmp" 2>/dev/null)" || deny "PR #$n と develop の比較が読めないため止めた"
-  [ "$reason" = 0 ] || deny "PR #$n はマージできない：develop より遅れている（${reason} コミット）。develop を取り込んで push し直すこと"
+  cmp="$(gh_get "repos/$repo/compare/$base...$sha")" || deny "PR #$n と $base の比較を GitHub から読めないため止めた"
+  reason="$(jq -r '.behind_by // "?"' <<<"$cmp" 2>/dev/null)" || deny "PR #$n と $base の比較が読めないため止めた"
+  [ "$reason" = 0 ] || deny "PR #$n はマージできない：$base より遅れている（${reason} コミット）。$base を取り込んで push し直すこと"
+
+  # 関門の設定は、PR の中身ではなく、向き先のブランチ（ユーザーがマージしたもの）から読む
+  manifest="$(gh_get "repos/$repo/contents/.github/merge-gate.json?ref=$base" | jq -r '.content' | base64 -d 2>/dev/null | jq -c 'select(type == "object" and .version == 1 and (.stages | type) == "object" and ((.protect // []) | type) == "array")' 2>/dev/null)" || manifest=""
+  [ -n "$manifest" ] || deny "PR #$n はマージできない：$base に .github/merge-gate.json がないか、読めない。先に pr-gate スキルの「CI を入れる」の手順で入れ、その PR をユーザーにマージしてもらうこと"
 
   files="$(gh_get "repos/$repo/pulls/$n/files?per_page=100" --paginate)" || deny "PR #$n の変更したファイルを GitHub から読めないため止めた"
-  bad="$(jq -rs --arg review "$REVIEW_PATHS_RE" --arg tests "$TEST_DIRS_RE" '
+  # GitHub が返すファイルは 3000 件まで。返ってきた数が PR の件数と違えば、見落としがあるので止める
+  reason="$(jq -rs --argjson pr "$pr" '(add // [] | length) as $got | ($pr.changed_files // $got) | if . == $got then "" else "変更したファイル（\(.) 件）を全部は読めない（\($got) 件）" end' <<<"$files" 2>/dev/null)" || deny "PR #$n の変更したファイルが読めないため止めた"
+  [ -z "$reason" ] || deny "PR #$n はマージできない：$reason"
+  bad="$(jq -rs --arg review "$REVIEW_PATHS_RE" --arg tests "$TEST_DIRS_RE" --arg specs "$SPEC_FILES_RE" --argjson m "$manifest" '
     (add // [])[]
     | select(
-        ([.filename, (.previous_filename // empty)] | any(test($review)))
+        ([.filename, (.previous_filename // empty)] | any(. as $f | test($review) or any(($m.protect // [])[]; . as $p | $f | startswith($p))))
         or (.status == "removed" and (.filename | test($tests)))
+        or (.status == "renamed" and ((.previous_filename // "") | test($specs) or test("(^|/)package\\.json$")))
+        or (.status == "removed" and (.filename | test("(^|/)package\\.json$")))
         or (.status == "renamed" and ((.previous_filename // "") | test($tests)) and (.filename | test($tests) | not))
       )
     | .filename' <<<"$files" 2>/dev/null)" || deny "PR #$n の変更したファイルが読めないため止めた"
-  [ -z "$bad" ] || deny "PR #$n はユーザーが見る PR（CI・安全設定・品質チェックの設定を変える、またはテストを消す）：$(printf '%s\n' "$bad" | paste -sd ' ' -)。マージはユーザーが行う"
+  [ -z "$bad" ] || deny "PR #$n はユーザーが見る PR（CI・安全設定・品質チェックの設定を変える、またはテストか仕様を消す）：$(printf '%s\n' "$bad" | paste -sd ' ' -)。マージはユーザーが行う"
 
-  if jq -es '(add // []) | any(.[]; .filename == "package.json")' <<<"$files" >/dev/null 2>&1; then
-    head_scripts="$(pkg_scripts "$repo" "$sha")" || deny "PR #$n の package.json を GitHub から読めないため止めた"
-    base_scripts="$(pkg_scripts "$repo" develop)" || deny "develop の package.json を GitHub から読めないため止めた"
-    [ "$head_scripts" = "$base_scripts" ] || deny "PR #$n は package.json の scripts を変えているので、ユーザーが見る PR。マージはユーザーが行う"
-  fi
+  # package.json の scripts。足したものは、scripts が空のときだけ通す
+  local pkg st
+  while IFS=$'\t' read -r st pkg; do
+    [ -n "$pkg" ] || continue
+    [[ "$pkg" =~ ^[A-Za-z0-9._/@-]+$ ]] || deny "PR #$n の $pkg の scripts を確かめられないため止めた。マージはユーザーが行う"
+    head_scripts="$(pkg_scripts "$repo" "$sha" "$pkg")" || deny "PR #$n の $pkg を GitHub から読めないため止めた"
+    base_scripts='{}'
+    [ "$st" = added ] || base_scripts="$(pkg_scripts "$repo" "$base" "$pkg")" || deny "$base の $pkg を GitHub から読めないため止めた"
+    [ "$head_scripts" = "$base_scripts" ] || deny "PR #$n は $pkg の scripts を変えているので、ユーザーが見る PR。マージはユーザーが行う"
+  done < <(jq -rs '(add // [])[] | select(.filename | test("(^|/)package\\.json$")) | [.status, .filename] | @tsv' <<<"$files")
+
+  # テスト: 段階ごとのジョブの結果
+  jobs=""
+  for id in $(jq -r '.workflow_runs[] | select(.conclusion == "success") | .id // empty' <<<"$runs"); do
+    [[ "$id" =~ ^[0-9]+$ ]] || continue
+    jobs+="$(gh_get "repos/$repo/actions/runs/$id/jobs?per_page=100" --paginate)" || deny "PR #$n の CI のジョブを GitHub から読めないため止めた"
+  done
+  tree="$(gh_get "repos/$repo/git/trees/$sha?recursive=1")" || deny "PR #$n のファイルの一覧を GitHub から読めないため止めた"
+  specs="$(jq -r --arg re "$SPEC_FILES_RE" 'if (.tree | type) != "array" then error("tree") elif .truncated then "（ファイルが多すぎて、仕様の有無を確かめられない）" else ([.tree[].path | select(test($re)) | select(test("(^|/)(node_modules|vendor)/") | not)] | .[0] // "") end' <<<"$tree" 2>/dev/null)" \
+    || deny "PR #$n のファイルの一覧が読めないため止めた"
+  reason="$(jq -rs --argjson m "$manifest" --arg specs "$specs" '
+    [.[].jobs[]?] as $jobs
+    | [ ("unit", "integration", "formal", "static", "secrets") as $s
+        | $m.stages[$s]
+        | if type != "object" then "merge-gate.json に \($s) の段階がない"
+          elif (.jobs | type) == "array" and (.jobs | length) > 0 then
+            .jobs[] as $name
+            | [$jobs[] | select(.name == $name)]
+            | if length == 0 then "\($s) のジョブ「\($name)」が、この SHA の CI にない"
+              elif any(.[]; .conclusion != "success") then "\($s) のジョブ「\($name)」が成功していない"
+              else empty end
+          elif $s == "secrets" then "秘密の検査（secrets）は「なし」にできない"
+          elif ((.none // "") | tostring | test("[^[:space:]]") | not) then "\($s) に、ジョブの名前（jobs）も、ない理由（none）も書かれていない"
+          elif $s == "formal" and $specs != "" then "形式検証の仕様（\($specs)）があるのに、流すジョブが書かれていない"
+          else empty end
+      ] | .[0] // ""' <<<"$jobs" 2>/dev/null)" || deny "PR #$n の CI のジョブが読めないため止めた"
+  [ -z "$reason" ] || deny "PR #$n はマージできない：$reason"
+
+  # AI レビュー: リポジトリの持ち主のアカウントが書いた、いちばん新しい結果のコメントだけを見る（ほかの人のコメントは信用しない）
+  [ -f "$REVIEW_GATE_JQ" ] || deny "AI レビューの確認に使う $REVIEW_GATE_JQ がないため止めた"
+  review="$(gh_get "repos/$repo/issues/$n/comments?per_page=100" --paginate)" || deny "PR #$n のコメントを GitHub から読めないため止めた"
+  review="$(jq -rs --arg owner "${repo%%/*}" '
+    [(add // [])[] | select(((.user.login // "") | ascii_downcase) == ($owner | ascii_downcase)) | select((.body // "") | startswith("<!-- ai-review-gate -->"))]
+    | sort_by(.id) | last | .body // ""' <<<"$review" 2>/dev/null)" || deny "PR #$n のコメントが読めないため止めた"
+  [ -n "$review" ] || deny "PR #$n はマージできない：AI レビューの結果のコメントがない。pr-gate スキルの手順でレビューし、結果を PR に書くこと"
+  reason="$(printf '%s' "$review" | jq -rRs --arg sha "$sha" -f "$REVIEW_GATE_JQ" 2>/dev/null)" || deny "PR #$n の AI レビューの結果が読めないため止めた"
+  [ -z "$reason" ] || deny "PR #$n はマージできない（AI レビュー）：$reason"
+
+  if simple_cmd; then allow "PR #$n は、マージの関門（テスト・AI レビュー・CI）をすべて通った"; fi
 }
 
 # ---- gh pr merge：まとめ用ブランチ（batch/〜）向けの PR だけ、条件を満たせば Claude がマージしてよい ----
@@ -982,7 +1301,7 @@ merge_gate() {
 #   5. CI の結果（statusCheckRollup）が 1 つ以上あり、全部が完了・成功（skipped と neutral は可。成功が 1 つ以上）
 # 「レビューで直すべき指摘が 0」は、フックでは確かめられないので CLAUDE.md のルールで守る。
 # 1 の形でない、2 の向き先が batch/ でない、または PR が読めないときは、batch/ 向けとはみなさず merge_gate で判断する
-# （merge_gate は自動化の対象のリポジトリかと、向き先が develop であることを GitHub から読み直して確かめるので、ここで読めなくても緩まない）。
+# （merge_gate は自動化の対象のリポジトリかと、向き先を GitHub から読み直して確かめるので、ここで読めなくても緩まない）。
 BATCH_MERGE_MSG='PR のマージはユーザーが行う。Claude がマージできるのは、向き先が batch/ で始まり、CI がすべて成功した作業ブランチの PR だけ（develop・main 向けは、自動化の対象のリポジトリで条件を満たすものを除き、ユーザーがマージする）'
 BATCH_MERGE_RE='^[[:blank:]]*gh[[:blank:]]+pr[[:blank:]]+merge[[:blank:]]+([0-9]+)[[:blank:]]+--(squash|merge|rebase)([[:blank:]]+--delete-branch)?[[:blank:]]+--match-head-commit[[:blank:]]+([0-9a-f]{40})[[:blank:]]*$'
 
@@ -1018,7 +1337,7 @@ batch_merge_gate() {
   [ -z "$reason" ] || deny "PR #$batch_n はマージできない：$reason。$BATCH_MERGE_MSG"
 }
 
-# 向き先が batch/ の PR は batch_merge_gate、それ以外は merge_gate（自動化の対象のリポジトリの develop 向け）で判断する
+# 向き先が batch/ の PR は batch_merge_gate、それ以外は merge_gate（マージの関門）で判断する
 if has '(^|[;&|(`[:space:]])gh[[:space:]]+pr[[:space:]]+merge'; then
   if is_batch_merge; then
     batch_merge_gate
@@ -1027,39 +1346,94 @@ if has '(^|[;&|(`[:space:]])gh[[:space:]]+pr[[:space:]]+merge'; then
   fi
 fi
 
-if has 'git[[:space:]]+push([[:space:]]|$)'; then
-  # git push [オプション] [リモート] … の、最初のオプションでない語をリモートとみなす
-  push_target=""
-  read -ra words <<<"$(printf '%s\n%s' "$cmd" "$cmd2" | grep -Eo 'git[[:space:]]+push([[:space:]][^;&|]*)?' | head -1)"
-  for w in "${words[@]:2}"; do
-    case "$w" in -*) ;; *) push_target="$w"; break ;; esac
-  done
+# ---- git push ----
+WORD='[A-Za-z0-9._/:@=-]+'
+PLAIN_PUSH_RE="^(cd $WORD && )?git( -C $WORD)? push( $WORD)*\$"
+if [ "${#PU_DIR[@]}" -gt 0 ] || has 'git[[:space:]]+push([[:space:]]|$)'; then
   set +e
-  push_repo="$(target_repo push "$push_target")"
-  if in_automation_list "$push_repo"; then
-    protect_check push "$push_target" auto
-    is_auto_push "$push_repo" \
-      || ask "自動化の対象のリポジトリだが、確認なしで通すのは「今の作業ブランチ（feature/・fix/・docs/）を同じ名前で push する」形だけ。push 先とブランチが正しいかを確かめてから許可すること"
-  else
-    protect_check push "$push_target"
-    ask "git push の前の確認（自動化の対象外のリポジトリ）。push 先とブランチが正しいかを確かめてから許可すること"
+  # git は環境変数でも、リポジトリ・設定・push 先を変えられる
+  if has '(^|[;&|(`[:space:]])GIT_(DIR|WORK_TREE|COMMON_DIR|CONFIG[A-Z0-9_]*)='; then
+    deny "git push の行き先を環境変数（GIT_DIR / GIT_CONFIG など）で変えるのは禁止。git -C <パス> を使うこと"
+  fi
+  if has '(^|[;&|(`[:space:]])[A-Za-z_][A-Za-z0-9_]*='; then
+    ask_later "git push と一緒に環境変数を変えている。push 先とブランチが正しいかを確かめてから許可すること"
+  fi
+  for i in "${!PU_DIR[@]}"; do
+    PA=(); IFS=$'\x1f' read -r -d '' -a PA <<<"${PU_ARGS[i]}"
+    # <<< が末尾に足す改行だけの単語を除く
+    [ "${#PA[@]}" -eq 0 ] || [ "${PA[-1]}" != $'\n' ] || unset 'PA[-1]'
+    [ "${PU_BAD[i]}" = 0 ] || deny "git -C / cd の先が ~ や変数を含み展開できないため、push の行き先を確かめられない。パスを展開して書くこと。$PROTECT_MSG"
+    [ "${PU_EXACT[i]}" = 1 ] || judge_push "$cwd" "${PU_ODD[i]}"
+    judge_push "${PU_DIR[i]}" "${PU_ODD[i]}"
+  done
+  # 単語に分けて見つけた数より、文字として出てくる数が多い：bash -c "…"・$(…)・xargs などの中にある push。
+  # どこで何を push するかを読めないので、今いるフォルダで確かめたうえで、必ず確認を出す
+  n1="$(printf '%s' "$cmd" | grep -Eo 'git[[:space:]]+push([[:space:]]|$)' | wc -l)"
+  n2="$(printf '%s' "$cmd2" | grep -Eo 'git[[:space:]]+push([[:space:]]|$)' | wc -l)"
+  if [ "$n1" -gt "${#PU_DIR[@]}" ] || [ "$n2" -gt "${#PU_DIR[@]}" ] || printf '%s' "$flat" | grep -Eq -- "$OPAQUE_TARGET_RE"; then
+    PA=()
+    judge_push "$cwd" 1
   fi
   set -e
 fi
 
-if has '(^|[;&|(`[:space:]])gh[[:space:]]+pr[[:space:]]+create([^[:alnum:]_-]|$)'; then
+# gh pr の行き先のフォルダを決める。cd の先を言い切れないときは確認を出す
+pr_dir() { # pr_dir <サブコマンド>...
+  local i s
+  JD="$cwd"
+  for i in "${!GH_SUB[@]}"; do
+    for s in "$@"; do
+      if [ "${GH_SUB[i]}" = "$s" ]; then
+        JD="${GH_DIR[i]}"
+        [ "${GH_EXACT[i]}" = 1 ] || ask_later "gh pr $s の行き先のフォルダを、cd のあとで言い切れない。相手のリポジトリが正しいかを確かめてから許可すること"
+      fi
+    done
+  done
+}
+
+if has '(^|[;&|(`[:space:]])gh[[:space:]]+pr[[:space:]]+(create|new)([^[:alnum:]_-]|$)'; then
   pr_target="$(printf '%s' "$cmd" | grep -Eo -- '(-R|--repo)([[:space:]]+|=)[^[:space:];&|]+' | head -1 | sed -E 's/^(-R|--repo)([[:space:]]+|=)//' || true)"
   set +e
+  pr_dir create new
   pr_repo="$(target_repo pr "$pr_target")"
   if in_automation_list "$pr_repo"; then
     protect_check pr "$pr_target" auto
-    is_auto_pr_create "$pr_repo" \
-      || ask "自動化の対象のリポジトリだが、確認なしで通すのは、向き先（--base）に develop か main を明示した gh pr create を 1 つだけ実行する形。PR の向き先が正しいかを確かめてから許可すること"
+    if ! is_auto_pr_create "$pr_repo"; then
+      ask_later "自動化の対象のリポジトリだが、確認なしで通すのは、向き先（--base）に develop・main・batch/〜 を明示した gh pr create を 1 つだけ実行する形。PR の向き先が正しいかを確かめてから許可すること"
+    elif [ -z "$ASK_LATER" ] && simple_cmd && pr_args_ok create; then
+      allow "自動化の対象のリポジトリ（$pr_repo）の PR 作成"
+    fi
   else
     protect_check pr "$pr_target"
-    ask "gh pr create の前の確認（自動化の対象外のリポジトリ）。PR の向き先が正しいかを確かめてから許可すること"
+    ask_later "gh pr create の前の確認（自動化の対象外のリポジトリ）。PR の向き先が正しいかを確かめてから許可すること"
   fi
   set -e
+fi
+
+# PR へのコメント・PR の説明の変更・下書きの解除：自動化の対象のリポジトリでは確認なし、ほかは確認を出す（権限ルールの ask の代わり）
+if has '(^|[;&|(`[:space:]])gh[[:space:]]+([^;&|]*[[:space:]])?((issue|pr)[[:space:]]+edit([[:space:]][^;&|]*)?[[:space:]]--remove-label|label[[:space:]]+(delete|edit|clone))([^[:alnum:]_-]|$)'; then
+  ask_later "ラベルを外す・消す前の確認。hold のラベルは、ユーザーが Claude のマージを止める印なので、外してよいかを確かめること"
+fi
+if has '(^|[;&|(`[:space:]])gh[[:space:]]+([^;&|]*[[:space:]])?pr[[:space:]]+(comment|edit|ready)([^[:alnum:]_-]|$)'; then
+  pr_sub="$(printf '%s' "$raw_cmd" | sed -nE 's/^gh pr (comment|edit|ready) .*/\1/p')"
+  set +e
+  pr_dir comment edit ready
+  pr_repo="$(target_repo pr "")"
+  if has 'https?://|[[:space:]](-R|--repo)'; then
+    ask_later "PR へのコメント・変更の前の確認（相手のリポジトリを指定している）。書き込む先が正しいかを確かめてから許可すること"
+  elif ! in_automation_list "$pr_repo"; then
+    ask_later "PR へのコメント・変更の前の確認（自動化の対象外のリポジトリ）。書き込む先と中身が正しいかを確かめてから許可すること"
+  elif [ -z "$ASK_LATER" ] && simple_cmd && [ -n "$pr_sub" ] && pr_args_ok "$pr_sub"; then
+    allow "自動化の対象のリポジトリ（$pr_repo）の PR への書き込み"
+  fi
+  set -e
+fi
+
+[ -z "$ASK_LATER" ] || ask "$ASK_LATER"
+# push だけの決まった形なら、確認の画面も出さない
+if [ "${#PU_DIR[@]}" -eq 1 ] && [[ "$raw_cmd" =~ $PLAIN_PUSH_RE ]] \
+  && [ "$(jq -r '.tool_input.dangerouslyDisableSandbox // false' <<<"$input")" = false ]; then
+  allow "自動化の対象のリポジトリの、main / develop のほかへの push"
 fi
 
 exit 0

@@ -34,6 +34,7 @@
       "gh pr view *",
       "gh pr list *",
       "gh pr checks *",
+      "gh pr diff *",
       "gh pr comment *",
       "gh pr edit *",
       "gh pr ready *",
@@ -42,6 +43,7 @@
       "gh issue list *",
       "gh issue comment *",
       "gh issue edit *",
+      "gh run list *",
       "gh run view *",
       "gh issue view *"
     ],
