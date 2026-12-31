@@ -883,6 +883,8 @@ pr_state ok
 # テストと点検の設定は、どの階層でも、ユーザーに回す
 for f in conftest.py tests/unit/conftest.py setup.cfg pyproject.toml packages/a/pyproject.toml noxfile.py .coveragerc \
   ruff.toml .ruff.toml mypy.ini .mypy.ini .pytest.ini .flake8 .pylintrc GNUmakefile .pre-commit-config.yaml \
+  .config/mise/config.toml .mise/config.toml mise-tasks/test .tool-versions .pnp.cjs .pnp.loader.mjs \
+  .yarnrc .yarnrc.yml .yarn/plugins/x.cjs deno.json .golangci.yml .oxlintrc.json mise.toml .mise.local.toml pylintrc.toml \
   .justfile tox.toml Taskfile.dist.yml taskfile.yml .pnpmfile.cjs \
   pylintrc .pylintrc.toml pyrightconfig.json packages/a/project.json turbo.json lefthook.yml .lefthook.toml bunfig.toml \
   pytest.toml .pytest.toml .eslintignore prettier.config.js .prettierignore .nycrc .nycrc.json nyc.config.js .c8rc.json ava.config.js .taprc \

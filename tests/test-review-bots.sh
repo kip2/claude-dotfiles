@@ -170,7 +170,7 @@ echo "--- 重大な指摘は、自動で閉じない ---"
 status_of() { sed -n '/^```json$/,/^```$/p' "$work/comment.md" | sed '1d;$d' | jq -r --arg i "/$1" "[.findings[] | select(.id | endswith(\$i)) | ${2:-.status}] | join(\",\")"; }
 found() { # found <ブランチ> <ファイル> <重大さ> <id> [中身] ： 新しいブランチで、指摘を 1 件記録してコミットする。番号は r1
   fresh "$1"; { echo "${5:-$4}"; lines 5 "$4"; } >"$r/$2"; g add -A; plan code; r1="$id"
-  result "[{\"id\":\"$4\",\"lens\":\"correctness\",\"severity\":\"$3\",\"file\":\"$2\",\"title\":\"t\"}]"; rb record "$id" "$work/res.json" >/dev/null
+  result "[{\"id\":\"$4\",\"lens\":\"correctness\",\"severity\":\"$3\",\"file\":\"$2\",\"title\":\"題名-$4\"}]"; rb record "$id" "$work/res.json" >/dev/null
 }
 finish() { g add -A; seen code; r2="$id"; g commit -q -m "$1"; seen security; rb comment >"$work/comment.md"; }
 for sev in critical high; do
@@ -190,7 +190,8 @@ is "名前を変えたあとの指摘も、閉じれば通り、結果に残る"
 found feature/br1 br.sh critical BR; g reset -q; mv "$r/br.sh" "$work/br.sh"
 fresh feature/br2; mv "$work/br.sh" "$r/br.sh"; echo '# note' >>"$r/br.sh"; finish br
 is "別のブランチへ移って 1 行足しても、同じファイルの指摘は残る" "指摘「$r1/BR」（critical）が未対応" "$(gate false 10)"
-is "拾った指摘に、元のブランチの名前が出る" feature/br1 "$(status_of BR .branch)"
+is "拾った指摘の題名とブランチの名前は、手元（標準エラー）にだけ出る" "1 1" "$(rb comment 2>&1 >/dev/null | grep -c '題名-BR。ブランチ: feature/br1') $(grep -c '題名-BR\|feature/br1' "$work/comment.md" | sed 's/^0$/1/;t;s/.*/0/')"
+is "PR に書く題名は、決まった文になる" "ほかのブランチで出た指摘" "$(status_of BR .title)"
 rb resolve "$r1" BR fixed "br.sh を直した" --by "$r2" >/dev/null; rb comment >"$work/comment.md"
 is "別のブランチの指摘も、閉じれば通り、閉じたブランチの結果に残る" " fixed" "$(gate false 10) $(status_of BR)"
 found feature/sm1 sm-old.sh high SM; g reset -q; mv "$r/sm-old.sh" "$work/sm.sh"
@@ -253,6 +254,22 @@ g reset -q; mv "$r/else2.sh" "$work/else2.sh"
 fresh feature/elsewhere; echo ew >"$r/elsewhere.sh"; finish ew
 is "resolve を流しただけのブランチの PR は止めない" " " "$(gate false 10) $(status_of EL)"
 # 別のブランチに、違う前の中身から、同じ壊れた中身を直しなしで入れる
+# 改行入りの名前のファイルで、直しのファイルがまだあるように見せる
+fresh feature/nl0; blob="$(echo nlfix | g hash-object -w --stdin)"; echo base >"$r/$(printf 'zz\n100644 blob %s\tnl-fix.sh' "$blob")"; g add -A; g commit -q -m nl0
+g update-ref refs/keep/dev refs/remotes/origin/develop; g update-ref refs/remotes/origin/develop HEAD
+found feature/nl1 nl.sh high NL; echo nlfix >"$r/nl-fix.sh"; g add -A; seen code; rb resolve "$r1" NL fixed "nl-fix.sh で直した" --by "$id" >/dev/null
+expect "改行入りの名前のファイルがあっても、閉じれば通る" ok "" rb check code
+mv "$r/nl-fix.sh" "$work/nl-fix.sh"; g add -A
+expect "改行入りの名前で、直しが残っているように見せても止まる" ng "nl.sh" rb check code
+g update-ref refs/remotes/origin/develop refs/keep/dev
+# まとめて見た記録のうち、片方のファイルだけを別のブランチに入れる
+fresh feature/mix1; echo m1 >"$r/mix-a.sh"; echo m2 >"$r/mix-b.sh"; echo m3 >"$r/mix-c.sh"; g add -A; plan code; r1="$id"
+result '[{"id":"MX","lens":"correctness","severity":"medium","file":"mix-b.sh","title":"題名-MX"},{"id":"MY","lens":"correctness","severity":"low","file":"mix-c.sh","title":"題名-MY"}]'; rb record "$id" "$work/res.json" >/dev/null
+rb resolve "$r1" MY accepted "理由-MY" >/dev/null; g reset -q; mv "$r"/mix-*.sh "$work/"
+fresh feature/mix2; cp "$work/mix-a.sh" "$r/"; finish mix
+is "ほかのブランチの medium・low も、題名と理由を PR に載せない" "0 2" "$(grep -c '題名-M\|理由-M' "$work/comment.md") $(grep -c 'ほかのブランチで出た指摘' "$work/comment.md")"
+is "伏せた指摘の題名と理由は、手元（標準エラー）で確かめられる" 1 "$(rb comment 2>&1 >/dev/null | grep -c '題名-MY.*理由-MY')"
+is "題名を伏せても、閉じた指摘なら関門を通る" "" "$(gate false 10)"
 fresh feature/sb1; echo v1 >"$r/src/a.sh"; g add -A; seen code; g commit -q -m v1; echo bad-sb >"$r/src/a.sh"; g add -A; plan code; r1="$id"
 result '[{"id":"SB","lens":"correctness","severity":"high","file":"src/a.sh","title":"t"}]'; rb record "$id" "$work/res.json" >/dev/null
 echo sbfix >"$r/sb-fix.sh"; g add -A; seen code; rb resolve "$r1" SB fixed "sb-fix.sh で直した" --by "$id" >/dev/null; g commit -q -m sb
@@ -306,6 +323,7 @@ found feature/cl1 cl.sh high CL; g reset -q; mv "$r/cl.sh" "$work/cl.sh"
 fresh feature/cl2; cp "$work/cl.sh" "$r/cl.sh"; echo '# note' >>"$r/cl.sh"; echo y >"$r/cl-fix.sh"; finish cl
 rb resolve "$r1" CL fixed "cl-fix.sh で直した" --by "$r2" >/dev/null; mv "$r/cl-fix.sh" "$work/cl-fix.sh"; echo '# more' >>"$r/cl.sh"; finish cl2
 is "閉じたブランチで直しを外すと、未対応に戻る" "指摘「$r1/CL」（high）が未対応" "$(gate false 10)"
+is "未対応に戻った、ほかのブランチの指摘も、題名を PR に載せない" "0 1" "$(grep -c '題名-CL' "$work/comment.md") $(rb comment 2>&1 >/dev/null | grep -c '題名-CL')"
 # 変更そのものをやめて直す
 found feature/wd wd.sh high WD
 expect "止めている指摘の番号が出る" ng "$r1 の WD" rb check code

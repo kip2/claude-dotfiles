@@ -145,8 +145,10 @@ JQ_LIB='
     | map({key: ., value: true}) | from_entries;
   def seen($t): blocked($t) as $b | reduce (.[] | .lenses as $l | .files[] | {fp, l: $l}) as $x ({}; if $b[$x.fp] then . else .[$x.fp] += $x.l end) | map_values(unique);'
 
+lines_z() { tr '\0\n' '\n\001'; } # -z の出力を 1 行ずつにする。名前の中の改行は別の文字にして、ほかの行と取り違えないようにする
+
 changed_json() { # changed_json <ツリー> <ツリー> ： 変わったファイルのパスと、前と後の中身を出す（JSON）
-  g "${DIFF[@]}" --raw --no-abbrev -z "$1" "$2" | tr '\0' '\n' \
+  g "${DIFF[@]}" --raw --no-abbrev -z "$1" "$2" | lines_z \
     | jq -Rnc '[inputs] | [range(0; length; 2) as $i | (.[$i] | split(" ")) as $k | {path: .[$i + 1], old: "\($k[0][1:]) \($k[2])", new: "\($k[1]) \($k[3])"}]'
 }
 
@@ -158,7 +160,7 @@ tree_json() { # tree_json [<コミット>] ：パスごとの「モード blob�
   local t="${1:-}"
   # ls-files には、git add -N で名前だけ登録したもの（コミットには入らない）も出るので、ツリーにしてから読む
   [ -n "$t" ] || t="$(index_tree)" || return 1
-  g ls-tree -r -z --full-tree "$t" | tr '\0' '\n' \
+  g ls-tree -r -z --full-tree "$t" | lines_z \
     | jq -Rnc '[inputs | capture("^(?<m>[0-9]+) [a-z]+ (?<s>[0-9a-f]+)\t(?<p>.*)$") | {key: .p, value: "\(.m) \(.s)"}] | from_entries'
 }
 
@@ -340,11 +342,14 @@ case "$cmd" in
                 elif .status == "open" and $p != "" and $now != $then then . + {status: "fixed", note: "指摘のあとに直し、もう一度レビューした"}
                 elif .status == "open" and $p != "" and ($paths[$p] | not) then empty # もう PR の差分にないファイル
                 else . end
-              # ほかのブランチから拾った指摘には、中身を見てから閉じられるように、元のブランチの名前を付ける
-              | {id, bot, lens, severity, title, status, note: (.note // "")}
-                + (if .status == "open" and ($mine | not) then {branch: $r.branch} else {} end)]}} end')" || die "結果をまとめられない"
+              # ほかのブランチで出て、このブランチで直したか誤りと示したのでもない指摘は、題名と元のブランチの名前（from）を、下で手元にだけ出す
+              | {id, bot, lens, severity, title, status, note: (.note // ""), closed_on}
+                + (if $mine or (.closed_on == $branch and (.status | IN("fixed", "rejected"))) then {} else {from: $r.branch} end)]}} end')" || die "結果をまとめられない"
     if [ "$(jq 'has("error")' <<<"$out")" = true ]; then jq -r .error <<<"$out" >&2; exit 1; fi
-    json="$(jq .ok <<<"$out")"
+    # 結果は PR に書かれ、公開のリポジトリでは誰でも読める。push していないブランチの名前や、直っていない弱点の題名は載せない
+    jq -r '[.ok.findings[] | select(has("from")) | "  \(.id)（\(.severity)・\(.status)）\(.title)。ブランチ: \(if .from == "" then "なし" else .from end)\(if .note != "" then "。理由: \(.note)" else "" end)"]
+      | if length > 0 then "ほかのブランチで出た指摘がある（題名は PR に載せない）。未対応（open）のものは、中身を確かめてから resolve で閉じること:", .[] else empty end' <<<"$out" >&2
+    json="$(jq '.ok | .findings |= map(del(.closed_on) | if has("from") then del(.from) + {title: "ほかのブランチで出た指摘", note: (if .status == "open" then "" else "手元の記録にある" end)} else . end)' <<<"$out")"
     printf '<!-- ai-review-gate -->\n## AI レビューの結果\n\n'
     jq -r 'def line: if .status == "skipped" then "動かしていない（\(.reason)）" else .lenses | join("・") end;
       "- コードレビュー役: \(.bots.code | line)", "- セキュリティレビュー役: \(.bots.security | line)",
