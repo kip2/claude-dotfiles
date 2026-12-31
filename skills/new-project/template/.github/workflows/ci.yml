@@ -1,5 +1,6 @@
 # マージの関門の CI。PR（develop・main・まとめ用ブランチ batch/〜 向け）と、develop・main への push で動く。
 #   - 何を流すかは .github/merge-gate.json の run に書く。手元でも bash .github/ci/run.sh all で同じものが流れる
+#     （テストの結果の比べ（results-*）は別。測れるかは bash .github/ci/results.sh measure <フォルダ> で確かめる）
 #   - Claude は、ここが全部成功し、AI レビューの結果が PR にあるときだけマージできる（安全フックが確かめる）
 #   - .github/ を変える PR は、ユーザーがマージする
 #
@@ -57,3 +58,103 @@ jobs:
           [ "$RESULT" = success ]
         env:
           RESULT: ${{ needs.stage.result }}
+
+  # ---- テストの結果を、向き先の版と比べる（PR のときだけ。設定の書き方は .github/ci/results.sh の先頭） ----
+  # テストか網羅率が減ったら、results-kept が飛ばされる。CI は成功のままで、安全フックが「ユーザーが見る PR」と判断する。
+  # 向き先と PR は別の機械で測る。向き先の側では、キャッシュ（actions/cache、setup-* の cache）を使わない（PR の側が書いたものを読むことがある）。
+  # 言語の版をそろえるときは、results-base と results-head の両方に、同じ actions/setup-node などを（SHA で固定して）「測る」の前に足す
+  results-base:
+    name: results-base
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # 合わせたコミットと、その親（1 つ目が向き先）
+          persist-credentials: false
+      - name: 向き先の版にする
+        run: git rev-parse -q --verify HEAD^2 && git checkout -q --detach HEAD^1
+      - name: 測る
+        # 測る手順を入れる PR では、向き先にまだない。何も残さず、比べるときにユーザーへ回す
+        run: if [ -f .github/ci/results.sh ]; then bash .github/ci/results.sh measure "$OUT"; else echo "向き先に、測る手順がまだない"; fi
+        env:
+          OUT: ${{ runner.temp }}/results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-base
+          path: |
+            ${{ runner.temp }}/results/status
+            ${{ runner.temp }}/results/root
+            ${{ runner.temp }}/results/tests.xml
+            ${{ runner.temp }}/results/lcov.info
+          if-no-files-found: warn
+          retention-days: 1
+
+  results-head:
+    name: results-head
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 測る
+        run: bash .github/ci/results.sh measure "$OUT"
+        env:
+          OUT: ${{ runner.temp }}/results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-head
+          path: |
+            ${{ runner.temp }}/results/status
+            ${{ runner.temp }}/results/root
+            ${{ runner.temp }}/results/tests.xml
+            ${{ runner.temp }}/results/lcov.info
+          if-no-files-found: warn
+          retention-days: 1
+
+  results-compare:
+    name: results-compare
+    if: github.event_name == 'pull_request'
+    needs: [results-base, results-head]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      kept: ${{ steps.compare.outputs.kept }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: 向き先の版にする # 比べる道具と設定は、PR のものを使わない
+        run: git rev-parse -q --verify HEAD^2 && git checkout -q --detach HEAD^1
+      # 結果がなければ「確かめられない」として、ユーザーへ回す
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: results-base
+          path: ${{ runner.temp }}/results/base
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: results-head
+          path: ${{ runner.temp }}/results/head
+      - name: 比べる
+        id: compare
+        run: if [ -f .github/ci/results.sh ]; then bash .github/ci/results.sh compare "$BASE" "$HEAD"; else echo "向き先に、測る手順がまだない"; fi
+        env:
+          BASE: ${{ runner.temp }}/results/base
+          HEAD: ${{ runner.temp }}/results/head
+
+  # 印だけのジョブ。安全フックは、これが成功しているかを見る（merge-gate.json の results の jobs）
+  results-kept:
+    name: results-kept
+    if: github.event_name == 'pull_request' && needs.results-compare.outputs.kept == 'true'
+    needs: [results-compare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 減っていない
+        run: echo "テストと網羅率は、向き先より減っていない"

@@ -10,6 +10,7 @@ description: 自分のリポジトリの PR を、マージの関門（テスト
 | 関門 | フックが見るもの |
 |---|---|
 | テスト | 向き先のブランチの `.github/merge-gate.json` に書かれた、単体・結合・形式検証・静的な点検・秘密の検査のジョブが全部成功 |
+| テストの結果 | 向き先の版より、通ったテストと網羅率が減っていない印（`results-kept`）が、この PR の CI で成功。`results` に「ない理由」が書いてあれば見ない |
 | AI レビュー | PR のコメントに、今の先頭のコミットについての 2 つのレビュー役の結果があり、未対応の指摘がない |
 | CI | そのコミットの GitHub Actions の実行が全部成功 |
 
@@ -18,6 +19,7 @@ description: 自分のリポジトリの PR を、マージの関門（テスト
 - `.github/`・`.claude/`・`.githooks/`・`CLAUDE.md`、テストと品質チェックの設定（`conftest.py`・`pyproject.toml`・`jest.config.*` など）、`merge-gate.json` の `protect` に書いた場所を変える PR
 - テストか形式検証の仕様を消す PR、`package.json` の `scripts` か、テストと点検の欄（`jest`・`eslintConfig` など）を変える PR
 - 上のファイルや `package.json` が、シンボリックリンクになっている PR（その PR で変えていなくても）、リンクを足す・変える PR、リンクかどうかを確かめられない PR
+- テストか網羅率が減った PR、減っていないと確かめられない PR（印のジョブが飛ばされる。何が減ったかは、CI の `results-compare` のまとめに出る。テストの名前を変えただけなら回さない。`coverage` が `false` のリポジトリでは回す）
 - リリース（既定のブランチが develop のリポジトリの main 向け）、`hold` のラベルが付いた PR
 
 これに当たる PR も、レビューの結果まで書いてから、ユーザーにマージを頼む。
@@ -53,6 +55,7 @@ description: 自分のリポジトリの PR を、マージの関門（テスト
 2. `.github/merge-gate.json` を、そのリポジトリに合わせる。
    - ひな形の CI を使う: `unit`・`integration` に、テストのコマンド（`run`）とジョブの名前（`jobs`。`unit`・`integration`）を書く。lint・型チェック・ビルドは `static` の `run` に足す。
    - 今の CI を使う: 各段階の `jobs` に、今のジョブの名前を書く。`run` は消す。足りない段階は、今の CI にジョブを足す。
+   - `results`（テストの結果の比べ）を書く。`run` は、テストを流して、JUnit の XML を `$OUT/tests.xml` に、網羅率（LCOV）を `$OUT/lcov.info` に書くコマンド。書き方は `.github/ci/results.sh` の先頭にある。vitest の例: `"run": "npm ci && npx vitest run --reporter=junit --outputFile=\"$OUT/tests.xml\" --coverage --coverage.reporter=lcov --coverage.reportsDirectory=\"$OUT\""`。手元では `bash .github/ci/results.sh measure <リポジトリの外のフォルダ>` で、2 つのファイルができるかを確かめる。今の CI を使うなら、ひな形の `ci.yml` の `results-` で始まる 4 つのジョブも足す。測る仕組みがなければ `{"none": "理由"}`。何も書かないと、フックが止める。
    - 流すものがない段階は `{"none": "理由"}`。`secrets` と、仕様があるときの `formal` は `none` にできない。
    - ほかに AI だけで変えさせたくない場所があれば `protect` に書く（パスの先頭。例: `"deploy/"`）。
 3. `bash .github/ci/run.sh all` で確かめ、PR を作る。**この PR はユーザーがマージする。**

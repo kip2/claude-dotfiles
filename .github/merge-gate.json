@@ -17,7 +17,7 @@
       "jobs": [
         "unit"
       ],
-      "run": "bash tests/run-guard-shards.sh 4 && bash tests/test-review-bots.sh && bash tests/test-adhd-hooks.sh"
+      "run": "bash tests/run-guard-shards.sh 4 && bash tests/test-review-bots.sh && bash tests/test-compare-results.sh && bash tests/test-adhd-hooks.sh"
     },
     "integration": {
       "jobs": [
@@ -43,6 +43,9 @@
       ],
       "run": "bash .github/ci/secrets.sh"
     }
+  },
+  "results": {
+    "none": "シェルのテストの結果を読む部品がまだない。tests/ を変える PR は、protect で全部ユーザーに回る"
   },
   "review": {
     "not_docs": "(^|/)(CLAUDE|AGENTS|GEMINI|SKILL|copilot-instructions)[^/]*\\.md$|(^|/)(\\.[^/]+|agents|skills|output-styles|commands|prompts)/|^orca\\.md$"

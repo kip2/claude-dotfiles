@@ -30,16 +30,25 @@ for f in "$dest"/.github/workflows/*.yml "$dest"/.github/workflows/*.yaml; do
 done
 
 if [ -n "$own_ci" ]; then
-  copy merge-gate.json
+  for f in merge-gate.json ci/results.sh ci/compare-results.py; do copy "$f"; done
   echo
   echo "もう CI がある（$own_ci）ので、CI は写していない。"
   echo ".github/merge-gate.json の各段階の jobs に、今の CI のジョブの名前（GitHub の画面に出る名前。matrix は「名前 (値)」）を書き、run は消すこと。"
   echo "足りない段階（形式検証・秘密の検査など）は、今の CI にジョブを足す。"
+  echo "テストの結果を比べるには、雛形の ci.yml の results-base・results-head・results-compare・results-kept の 4 つのジョブを今の CI に足し、merge-gate.json の results を書くこと（雛形: $src/workflows/ci.yml）。"
 else
-  for f in merge-gate.json ci/run.sh ci/formal.sh ci/static.sh ci/secrets.sh workflows/ci.yml; do copy "$f"; done
+  for f in merge-gate.json ci/run.sh ci/formal.sh ci/static.sh ci/secrets.sh ci/results.sh ci/compare-results.py workflows/ci.yml; do copy "$f"; done
   echo
-  echo ".github/merge-gate.json の unit・integration に、テストのコマンド（run）とジョブの名前（jobs）を書くこと。"
+  echo ".github/merge-gate.json の unit・integration に、テストのコマンド（run）とジョブの名前（jobs）を、results に、テストの結果を測るコマンドを書くこと。"
   echo "既定のブランチが develop・main でなければ、.github/workflows/ci.yml の branches も直すこと。"
   echo "手元の確認: bash .github/ci/run.sh all"
+fi
+# 前のひな形のファイルは上書きしないので、足りないものを伝える
+ci="$dest/.github/workflows/ci.yml"; run="$dest/.github/ci/run.sh"
+if [ -f "$ci" ] && grep -q '\.github/ci/run\.sh' "$ci" && ! grep -q '^  results-kept:' "$ci"; then
+  echo "前のひな形の ci.yml が残っている。テストの結果を比べるには、$src/workflows/ci.yml の results- で始まる 4 つのジョブを足すこと（results を none にするなら要らない）。"
+fi
+if [ -f "$run" ] && ! grep -q 'compare-results' "$run"; then
+  echo "前のひな形の ci/run.sh が残っている。.github/ci/run.sh を、$src/ci/run.sh に差し替えること（比べる道具をコードと数えて、unit が none のとき失敗する）。"
 fi
 echo "この PR（.github/ を変えるもの）は、ユーザーがマージする。"
