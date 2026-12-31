@@ -23,8 +23,8 @@ result() { # result [指摘の JSON] ： 予定の観点を全部終えた結果
   jq --argjson f "${1:-[]}" '{lenses: (.lenses | map({key: ., value: {verdict: "done", summary: "s"}}) | from_entries), findings: $f}' "$work/plan.json" >"$work/res.json"
 }
 lines() { seq 1 "$1" | sed "s/^/$2/"; }
-gate() { # gate <ドキュメントだけか> <行数> ： 出したコメントを、関門の判定にかける。通れば空
-  jq -rRs --arg sha "$(g rev-parse HEAD)" --arg base "$(g merge-base HEAD refs/remotes/origin/develop)" --argjson docs_only "$1" --argjson lines "$2" --argjson cfg "$(jq -c . "$repo/hooks/review-bots.json")" \
+gate() { # gate <ドキュメントだけか> <行数> [テストの行が消えたか] ： 出したコメントを、関門の判定にかける。通れば空
+  jq -rRs --arg sha "$(g rev-parse HEAD)" --arg base "$(g merge-base HEAD refs/remotes/origin/develop)" --argjson docs_only "$1" --argjson lines "$2" --argjson tests_cut "${3:-false}" --argjson cfg "$(jq -c . "$repo/hooks/review-bots.json")" \
     -f "$repo/hooks/review-gate.jq" "$work/comment.md"
 }
 
@@ -432,9 +432,85 @@ g update-ref refs/remotes/origin/main refs/remotes/origin/develop; g update-ref 
 g switch -q -c feature/tomain; echo 1 >"$r/t.sh"; g add -A; seen code; g commit -q -m t; seen security
 rb comment >"$work/comment.md"
 base_main="$(g merge-base HEAD refs/remotes/origin/main)"
-is "違う向き先で作った結果は、関門で止まる" 1 "$(jq -rRs --arg sha "$(g rev-parse HEAD)" --arg base "$base_main" --argjson docs_only false --argjson lines 5 --argjson cfg "$(jq -c . "$repo/hooks/review-bots.json")" -f "$repo/hooks/review-gate.jq" "$work/comment.md" | grep -c 'PR の向き先と違う')"
+is "違う向き先で作った結果は、関門で止まる" 1 "$(jq -rRs --arg sha "$(g rev-parse HEAD)" --arg base "$base_main" --argjson docs_only false --argjson lines 5 --argjson tests_cut false --argjson cfg "$(jq -c . "$repo/hooks/review-bots.json")" -f "$repo/hooks/review-gate.jq" "$work/comment.md" | grep -c 'PR の向き先と違う')"
 expect "本当の向き先で作ると、見ていない分が出る" ng "evil.sh" rb comment --base main
 g update-ref refs/remotes/origin/develop refs/remotes/origin/main
+
+echo "--- テストの行が消える、小さい変更 ---"
+fresh feature/cut0; mkdir -p "$r/tests"; lines 9 t >"$r/tests/a.sh"; lines 9 t >"$r/tests/b.sh"; lines 9 u >"$r/src/u.sh"; g add -A; seen code; g commit -q -m tests
+g update-ref refs/keep/dev refs/remotes/origin/develop; g update-ref refs/remotes/origin/develop HEAD
+lens() { jq -r '.lenses | join(",")' "$work/plan.json"; }
+g switch -q -c feature/cut1; lines 8 t >"$r/tests/a.sh"; echo x >"$r/src/n.sh"; g add -A; plan code
+is "60 行以下でも、テストの行が消えたら tests の観点が要る" "correctness,adversarial,tests sonnet" "$(lens) $(jq -r .model "$work/plan.json")"
+result; jq 'del(.lenses.tests)' "$work/res.json" >"$work/res2.json"
+expect "tests の観点が欠けたら記録しない" ng "終わっていない観点がある: tests" rb record "$id" "$work/res2.json"
+expect "記録に失敗したら、commit を通さない" ng "tests/a.sh" rb check code
+rb record "$id" "$work/res.json" >/dev/null; g commit -q -m cut; plan security
+is "セキュリティレビュー役の観点は変わらない" "attack,privacy" "$(lens)"
+result; rb record "$id" "$work/res.json" >/dev/null; rb comment >"$work/comment.md"
+is "結果に tests の観点が出て、関門を通る" " correctness・adversarial・tests" "$(gate false 3 true) $(sed -n 's/^- コードレビュー役: //p' "$work/comment.md")"
+lines 12 t >"$r/tests/a.sh"; g add -A; plan code
+is "消したあとのコミットで、行を足すだけなら観点は増えない" "correctness,adversarial" "$(lens)"
+result; rb record "$id" "$work/res.json" >/dev/null; g commit -q -m more; lines 8 t >"$r/tests/a.sh"; echo t9b >>"$r/tests/a.sh"; g add -A; seen code; g commit -q -m again; seen security
+expect "同じテストのファイルを変えたコミットのどれかを tests で見ていなければ、結果を作らない" ng "code の tests（tests/a.sh）" rb comment
+plan code --pr --full; result; rb record "$id" "$work/res.json" >/dev/null; rb comment >"$work/comment.md"
+is "PR 全体を見直せば、通る" "" "$(gate false 5 true)"
+fresh feature/cut2; lines 12 t >"$r/tests/a.sh"; lines 3 u >"$r/src/u.sh"; g add -A; plan code
+is "テストの行が増えるだけ・ソースの行が消えるだけなら、観点は増えない" "correctness,adversarial" "$(lens)"
+result; rb record "$id" "$work/res.json" >/dev/null; g commit -q -m grow; seen security; rb comment >"$work/comment.md"
+is "GitHub の側でテストの行が消えていれば、関門は tests を求める" " コードレビュー役の観点が足りない（tests）" "$(gate false 9) $(gate false 9 true)"
+is "大きい変更では、足りない観点を 1 回だけ言う" "コードレビュー役の観点が足りない（tests、scope）" "$(gate false 100 true)"
+fresh feature/cut3; mv "$r/tests/b.sh" "$work/cut-b.sh"; g add -A; plan code
+is "テストのファイルを消しても、tests の観点が要る" "correctness,adversarial,tests" "$(lens)"
+fresh feature/cut5; { lines 8 u; echo u9b; } >"$r/tests/u.sh"; mv "$r/src/u.sh" "$work/cut-u.sh"; g add -A; plan code
+is "テストでないファイルをテストの場所へ移して直しても、観点は増えない（関門と同じ数え方）" "correctness,adversarial" "$(lens)"
+fresh feature/cut4; lines 7 t >"$r/tests/a.sh"; g add -A; plan code
+f="$r/.git/claude-review/code/$id.json"; jq '.lenses -= ["tests"]' "$f" >"$work/cut4.json" && cp "$work/cut4.json" "$f" # tests を見ない版の記録
+jq '.lenses -= ["tests"]' "$work/plan.json" >"$work/plan4.json" && cp "$work/plan4.json" "$work/plan.json"
+result; rb record "$id" "$work/res.json" >/dev/null
+expect "commit の前の確認は、観点の中身までは見ない（PR の結果で止める）" ok "" rb check code
+g commit -q -m cut4; seen security
+expect "tests を見ていなければ、PR の結果を作らない" ng "code の tests（tests/a.sh）" rb comment
+fresh feature/cut6; : >"$r/tests/empty.sh"; g add -A; seen code; g commit -q -m empty; g update-ref refs/remotes/origin/develop HEAD
+g switch -q -c feature/cut7; g mv tests/empty.sh tests/moved.sh; plan code
+is "空のテストのファイルでも、消えれば tests の観点が要る（関門の名前の変更の数え方と同じ）" "correctness,adversarial,tests" "$(lens)"
+# 向き先が足したテストの行を、取り込みのときに捨てる
+fresh feature/own1; { echo changed; lines 8 t; } >"$r/tests/b.sh"; echo o >"$r/src/own.sh"; g add -A; seen code; g commit -q -m own1; seen security
+g switch -q -c feature/up refs/remotes/origin/develop; { lines 9 t; echo added; } >"$r/tests/b.sh"; g add -A; g commit -q -m up; g update-ref refs/remotes/origin/develop HEAD
+g switch -q feature/own1; g merge -q -s ours -m ours feature/up; seen security
+expect "取り込みで向き先のテストの行を捨てたら、コミットごとの記録だけでは結果を作らない" ng "tests/b.sh" rb comment
+plan code --pr --full; result; rb record "$id" "$work/res.json" >/dev/null; rb comment >"$work/comment.md"
+is "取り込んだあとの差分を見れば、結果を作れる" "" "$(gate false 5 true)"
+g switch -q -c feature/up2 refs/remotes/origin/develop; echo z >"$r/src/up2.sh"; g add -A; g commit -q -m up2; g update-ref refs/keep/up2 HEAD
+g switch -q -c feature/own2 refs/remotes/origin/develop; echo o2 >"$r/src/own2.sh"; lines 7 u >"$r/src/u.sh"; g add -A; seen code; g commit -q -m own2; echo o3 >"$r/src/own2.sh"; g add -A; seen code; g commit -q -m own3
+g update-ref refs/remotes/origin/develop refs/keep/up2; g merge -q -m merge refs/remotes/origin/develop; seen security; rb comment >"$work/comment.md"
+is "関係のない変更を取り込んだだけなら、見直さずに通る" "" "$(gate false 5)"
+# 別の枝を挟んで取り込み、向き先の変更を捨てる。どのコミットも見てあっても、向き先の中身から今の中身へはたどれない
+fresh feature/side1; echo side1 >"$r/src/u.sh"; g add -A; seen code; g commit -q -m side1
+g switch -q -c feature/side0 refs/remotes/origin/develop; { lines 9 u; echo added; } >"$r/src/u.sh"; g add -A; g commit -q -m side0; g update-ref refs/remotes/origin/develop HEAD
+g switch -q -c feature/side2; { lines 9 u; echo added2; } >"$r/src/u.sh"; g add -A; seen code; g commit -q -m side2
+g switch -q feature/side1; g merge -q -s ours -m ours feature/side2; seen security
+expect "別の枝を挟んで向き先の変更を捨てても、結果を作らない" ng "code の adversarial・correctness（src/u.sh）" rb comment
+# 同じファイルを 2 回に分けて変え、どちらも見てあれば、つながる
+fresh feature/chain; echo c1 >"$r/src/u.sh"; g add -A; seen code; g commit -q -m c1; echo c2 >"$r/src/u.sh"; g add -A; seen code; g commit -q -m c2; seen security
+rb comment >"$work/comment.md"
+is "見た差分が、向き先の中身から今の中身までつながれば通る" "" "$(gate false 5)"
+echo c3 >"$r/src/u.sh"; g add -A; g commit -q -m c3; echo c4 >"$r/src/u.sh"; g add -A; seen code; g commit -q -m c4; seen security
+expect "途中に見ていない差分があれば、つながらない" ng "src/u.sh" rb comment
+chmod +x "$r/src/u.sh"; echo c2 >"$r/src/u.sh"; g add -A; g commit -q -m mode; seen security
+expect "実行の権限だけが違う中身も、つながっているとみなさない" ng "src/u.sh" rb comment
+q='tests/q"\t.sh' # 名前に、git が引用符で囲んで出す文字が入っている
+fresh feature/quote0; lines 9 t >"$r/$q"; g add -A; seen code; g commit -q -m q0; g update-ref refs/remotes/origin/develop HEAD
+g switch -q -c feature/up3; echo z >"$r/src/up3.sh"; g add -A; g commit -q -m up3
+g switch -q -c feature/quote1 refs/remotes/origin/develop; lines 8 t >"$r/$q"; g add -A; seen code; g commit -q -m q1; g update-ref refs/remotes/origin/develop feature/up3
+g merge -q --no-commit --no-ff feature/up3 >/dev/null 2>&1; lines 5 t >"$r/$q"; g add -A; g commit -q -m "merge and cut"; seen security
+expect "取り込みのコミットの中で消したテストの行は、名前に引用符があっても見直しになる" ng "まだ見ていない分がある: code の" rb comment
+fresh feature/cut8; lines 6 t >"$r/tests/a.sh"; lines 80 w >"$r/src/w.sh"; g add -A; plan code
+is "大きい変更でテストの行も消えたとき、tests は 1 回だけ" "correctness,adversarial,tests,scope" "$(lens)"
+result; rb record "$id" "$work/res.json" >/dev/null; g commit -q -m cut8; seen security; rb comment >"$work/comment.md"
+is "大きい変更の結果にも、tests は 1 回だけ" "correctness・adversarial・tests・scope" "$(sed -n 's/^- コードレビュー役: //p' "$work/comment.md")"
+is "テストの見分け方が、関門のものと同じ" "$(sed -n "s/^TEST_DIRS_RE='\(.*\)'\$/\1/p" "$repo/hooks/guard-bash.sh")" "$(jq -r .tests "$repo/hooks/review-bots.json")"
+g update-ref refs/remotes/origin/develop refs/keep/dev
 
 echo "--- ドキュメントだけの PR ---"
 g switch -q -c docs/only refs/remotes/origin/develop; echo 'y' >>"$r/README.md"; g add -A; g commit -q -m docs

@@ -4,6 +4,7 @@
   "timeout_minutes": 30,
   "docs": "\\.(md|mdx|rst|adoc|png|jpe?g|gif|webp)$|(^|/)(LICENSE|LICENSE-MIT|LICENSE-APACHE|COPYING|NOTICE|README|CHANGELOG)(\\.txt)?$",
   "not_docs": "(^|/)(CLAUDE|AGENTS|GEMINI|SKILL|copilot-instructions)[^/]*\\.md$|(^|/)(\\.[^/]+|agents|skills|output-styles|commands|prompts)/",
+  "tests": "(^|/)(test|tests|e2e|spec|specs|__tests__)/|[._-](test|spec)\\.[^/]+$|(^|/)test_[^/]+$|Tests?\\.[a-z]+$|\\.(tla|als|dfy|qnt|pml|smv|prism|fizz|cfg)$",
   "code": {
     "small": ["correctness", "adversarial"],
     "full": ["correctness", "adversarial", "tests", "scope"]

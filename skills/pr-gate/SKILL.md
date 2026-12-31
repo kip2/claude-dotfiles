@@ -55,7 +55,7 @@ description: 自分のリポジトリの PR を、マージの関門（テスト
 2. `.github/merge-gate.json` を、そのリポジトリに合わせる。
    - ひな形の CI を使う: `unit`・`integration` に、テストのコマンド（`run`）とジョブの名前（`jobs`。`unit`・`integration`）を書く。lint・型チェック・ビルドは `static` の `run` に足す。
    - 今の CI を使う: 各段階の `jobs` に、今のジョブの名前を書く。`run` は消す。足りない段階は、今の CI にジョブを足す。
-   - `results`（テストの結果の比べ）を書く。`run` は、テストを流して、JUnit の XML を `$OUT/tests.xml` に、網羅率（LCOV）を `$OUT/lcov.info` に書くコマンド。書き方は `.github/ci/results.sh` の先頭にある。vitest の例: `"run": "npm ci && npx vitest run --reporter=junit --outputFile=\"$OUT/tests.xml\" --coverage --coverage.reporter=lcov --coverage.reportsDirectory=\"$OUT\""`。手元では `bash .github/ci/results.sh measure <リポジトリの外のフォルダ>` で、2 つのファイルができるかを確かめる。今の CI を使うなら、ひな形の `ci.yml` の `results-` で始まる 4 つのジョブも足す。測る仕組みがなければ `{"none": "理由"}`。何も書かないと、フックが止める。
+   - `results`（テストの結果の比べ）を書く。`run` は、テストを流して、JUnit の XML を `$OUT/tests.xml` に、網羅率（LCOV）を `$OUT/lcov.info` に書くコマンド。書き方は `.github/ci/results.sh` の先頭にある。vitest の例: `"run": "npm ci && npx --no-install vitest run --reporter=junit --outputFile=\"$OUT/tests.xml\" --coverage --coverage.reporter=lcov --coverage.reportsDirectory=\"$OUT\""`。手元では `bash .github/ci/results.sh measure <リポジトリの外のフォルダ>` で、2 つのファイルができるかを確かめる。今の CI を使うなら、ひな形の `ci.yml` の `results-` で始まる 4 つのジョブも足す。測る仕組みがなければ `{"none": "理由"}`。何も書かないと、フックが止める。
    - 流すものがない段階は `{"none": "理由"}`。`secrets` と、仕様があるときの `formal` は `none` にできない。
    - ほかに AI だけで変えさせたくない場所があれば `protect` に書く（パスの先頭。例: `"deploy/"`）。
 3. `bash .github/ci/run.sh all` で確かめ、PR を作る。**この PR はユーザーがマージする。**

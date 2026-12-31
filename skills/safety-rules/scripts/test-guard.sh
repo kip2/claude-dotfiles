@@ -135,7 +135,7 @@ g "$work/gitlab" remote add origin https://gitlab.com/test/repo.git
 #   specnone・specrun（仕様があり、流すジョブがない・ある）/ treefail・treetrunc（ファイルの一覧が読めない・途中まで）
 #   mvspec（仕様を vendor/ へ移した）/ subclaude・jestconf・rmpytest・subpkg（下の階層の設定・テストの設定・テストの削除・scripts）/ manyruns（CI の実行が多すぎる）
 #   protect（protect に書いた場所を変えた）/ rmspec（仕様を消した）/ morefiles（変更したファイルを全部は読めない）
-#   rvnone・rvfail・rvother・rvold・rvopen・rvhigh・rvlens・rvfailverdict・rvnonote・rvbroken・rvnewer・rvnosec・rvskill・rvfakeskip・rvlarge・rvbase・rvreq（AI レビューの結果。下の表のとおり）
+#   rvnone・rvfail・rvother・rvold・rvopen・rvhigh・rvlens・rvfailverdict・rvnonote・rvbroken・rvnewer・rvnosec・rvskill・rvfakeskip・rvlarge・rvbase・rvreq・rvcut・rvcutmoved・rvcutfull・rvcutin・rvcutdoc・rvcutname（AI レビューの結果。下の表のとおり）
 #   paged（2 ページ目に .claude/）/ pkgscripts（package.json の scripts を変えた）/ pkgdeps（scripts 以外だけ変えた）
 #   file:<パス>（そのファイルだけを変えた）/ pkgfield:<欄>（package.json にその欄を足した）/ pkgempty（中身のない jest の欄を足した）/ pkgaddjest・pkgaddplain（jest の欄がある・依存だけの package.json を足した）
 #   retarget・retargetauto・retargettwice・retargetsame（CI のあとか同じ時刻に、向き先が変わった）/ retargetother（変えたあとは別の CI だけ）/ retargetok・retargetpush（通る）
@@ -242,6 +242,11 @@ case "$2" in
       rvdocs) echo '[{"filename":"docs/a.md","status":"modified","additions":900,"deletions":0}]' ;;
       rvreq) echo '[{"filename":"requirements.txt","status":"modified","additions":3,"deletions":0}]' ;;
       rvskill) echo '[{"filename":"skills/x/SKILL.md","status":"modified","additions":3,"deletions":0}]' ;;
+      rvcut | rvcutfull) echo '[{"filename":"src/app.ts","status":"modified","additions":3,"deletions":1},{"filename":"test/unit/a.test.ts","status":"modified","additions":2,"deletions":1}]' ;;
+      rvcutname) echo '[{"filename":"test/unit/a.test.ts.disabled","previous_filename":"test/unit/a.test.ts","status":"renamed","additions":0,"deletions":0}]' ;; # 名前だけを変えた
+      rvcutin) echo '[{"filename":"test/unit/b.ts","previous_filename":"src/b.ts","status":"renamed","additions":1,"deletions":1}]' ;; # テストでない場所からテストの場所へ
+      rvcutdoc) echo '[{"filename":"src/app.ts","status":"modified","additions":3,"deletions":1},{"filename":"test/README.md","status":"modified","additions":0,"deletions":1}]' ;;
+      rvcutmoved) echo '[{"filename":"test/unit/b.test.ts","previous_filename":"test/unit/a.test.ts","status":"renamed","additions":0,"deletions":1}]' ;;
       rvlarge | rvlargefull) echo '[{"filename":"src/app.ts","status":"modified","additions":50,"deletions":40}]' ;;
       *) echo '[{"filename":"src/app.ts","status":"modified","additions":3,"deletions":1},{"filename":"test/unit/a.test.ts","status":"added","additions":5,"deletions":0}]' ;;
     esac ;;
@@ -348,6 +353,7 @@ case "$2" in
       rvaccepted) f="$(fd medium accepted n)" ;; # 重大でない指摘を、理由付きで直さない（通る）
       rvdocs) code='"skipped"'; sec='"skipped"' ;; # ドキュメントだけなら、動かさなくてよい（通る）
       rvskill | rvfakeskip | rvreq) code='"skipped"'; sec='"skipped"' ;; # ドキュメントだけではないのに、動かしていない
+      rvcutfull) code='"pass","lenses":["correctness","adversarial","tests"]' ;; # テストの行が消えたので、tests も見た（通る）
       rvlargefull) code='"pass","lenses":["correctness","adversarial","tests","scope"]'; sec='"pass","lenses":["attack","weakness","privacy"]' ;;
     esac
     j="$(printf '{"version":2,"head":"%s","base":"%s","bots":{"code":{"status":%s},"security":{"status":%s}},"findings":%s}' "$head" "$BASE" "$code" "$sec" "$f")"
@@ -922,14 +928,14 @@ check DENY  auto    "$M"
 remote_state ok
 echo "--- マージの関門: テスト・AI レビュー・CI（偽の gh を使う） ---"
 check PASS  auto "$M"
-for s in basedefault specrun rvfixed rvaccepted rvdocs rvlargefull; do
+for s in basedefault specrun rvfixed rvaccepted rvdocs rvlargefull rvcutfull rvcutin rvcutdoc; do
   echo "  （PR の状態: $s）"
   pr_state "$s"
   check PASS auto "$M"
 done
 for s in baserelease hold nomanifest badmanifest nounit nonenoreason nosecrets nojob jobskipped jobfail jobsfail \
   specnone treefail treetrunc protect rmspec mvspec subclaude jestconf rmpytest subpkg pkgempty pkgaddjest manyruns morefiles \
-  rvnone rvfail rvother rvold rvopen rvhigh rvlens rvfailverdict rvnonote rvbroken rvnewer rvnosec rvskill rvfakeskip rvlarge rvbase rvreq; do
+  rvnone rvfail rvother rvold rvopen rvhigh rvlens rvfailverdict rvnonote rvbroken rvnewer rvnosec rvskill rvfakeskip rvlarge rvbase rvreq rvcut rvcutmoved rvcutname; do
   echo "  （PR の状態: $s）"
   pr_state "$s"
   check DENY auto "$M"
@@ -948,6 +954,10 @@ done
 # 印がないときは、ユーザーが見る PR だと分かる文で止める
 pr_state resskipped
 says auto "$M" "テストか網羅率が減った"
+for s in rvcut rvcutmoved rvcutname; do
+  pr_state "$s"
+  says auto "$M" "コードレビュー役の観点が足りない（tests）"
+done
 pr_state resunset
 says auto "$M" "results がない"
 for s in resbad resempty; do
