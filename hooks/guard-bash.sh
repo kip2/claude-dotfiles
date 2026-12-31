@@ -1464,9 +1464,10 @@ pkg_checks() { # pkg_checks <owner/repo> <ref> <パス>
 #      見張るファイルがシンボリックリンクになっていない。リンクを足していない・変えていない
 #   7. テスト: 向き先のブランチの .github/merge-gate.json に書かれた、単体・結合・形式検証・静的な点検・秘密の検査の
 #      ジョブが、全部成功している（skipped は不可）。仕様のファイルがあるのに、形式検証を「なし」にはできない
-#   8. AI レビュー: リポジトリの持ち主が書いた、その SHA のレビュー結果のコメントがあり、2 つのレビュー役の観点がそろい、重大な指摘が残っていない（review-gate.jq）
+#   8. テストの結果: 設定の results に書かれた、向き先より減っていない印のジョブが、この PR の CI で成功している（「なし」と理由があれば見ない）
+#   9. AI レビュー: リポジトリの持ち主が書いた、その SHA のレビュー結果のコメントがあり、2 つのレビュー役の観点がそろい、重大な指摘が残っていない（review-gate.jq）
 merge_gate() {
-  local repo n sha pr base runs cmp files reason bad head_checks base_checks manifest jobs id tree specs review rcfg docs_only lines mbase hb events changed siblings counted
+  local repo n sha pr base runs cmp files reason bad head_checks base_checks manifest jobs id tree specs review rcfg docs_only lines mbase hb events changed siblings counted event one pr_jobs
   local re='^[[:blank:]]*gh[[:blank:]]+pr[[:blank:]]+merge[[:blank:]]+([0-9]+)[[:blank:]]+--(squash|merge)([[:blank:]]+--delete-branch)?[[:blank:]]+--match-head-commit[[:blank:]]+([0-9a-f]{40})[[:blank:]]*$'
 
   repo="$(target_repo pr "")"
@@ -1580,11 +1581,13 @@ merge_gate() {
   done < <(jq -rs '(add // [])[] | select(.filename | test("(^|/)package\\.json$")) | [.status, .filename] | @tsv' <<<"$files")
 
   # テスト: 段階ごとのジョブの結果
-  jobs=""
-  for id in $(jq -r '.[].id // empty' <<<"$counted"); do
+  jobs=""; pr_jobs=""
+  while read -r id event; do
     [[ "$id" =~ ^[0-9]+$ ]] || continue
-    jobs+="$(gh_get "repos/$repo/actions/runs/$id/jobs?per_page=100" --paginate)" || deny "PR #$n の CI のジョブを GitHub から読めないため止めた"
-  done
+    one="$(gh_get "repos/$repo/actions/runs/$id/jobs?per_page=100" --paginate)" || deny "PR #$n の CI のジョブを GitHub から読めないため止めた"
+    jobs+="$one"
+    [ "$event" != pull_request ] || pr_jobs+="$one"
+  done < <(jq -r '.[] | "\(.id // "") \(.event)"' <<<"$counted")
   specs="$(jq -r --arg re "$SPEC_FILES_RE" 'if (.tree | type) != "array" then error("tree") elif .truncated then "（ファイルが多すぎて、仕様の有無を確かめられない）" else ([.tree[].path | select(test($re)) | select(test("(^|/)(node_modules|vendor)/") | not)] | .[0] // "") end' <<<"$tree" 2>/dev/null)" \
     || deny "PR #$n のファイルの一覧が読めないため止めた"
   reason="$(jq -rs --argjson m "$manifest" --arg specs "$specs" '
@@ -1603,6 +1606,25 @@ merge_gate() {
           elif $s == "formal" and $specs != "" then "形式検証の仕様（\($specs)）があるのに、流すジョブが書かれていない"
           else empty end
       ] | .[0] // ""' <<<"$jobs" 2>/dev/null)" || deny "PR #$n の CI のジョブが読めないため止めた"
+  [ -z "$reason" ] || deny "PR #$n はマージできない：$reason"
+
+  # テストの結果: 向き先より減っていない印のジョブ（.github/ci/compare-results.py が決める）が成功しているか。
+  # push の CI では、このジョブがいつも飛ばされるので、この PR の CI だけを数える
+  reason="$(jq -rs --argjson m "$manifest" '
+    [.[].jobs[]?] as $jobs
+    | $m.results
+    | if type != "object" then "向き先の merge-gate.json に results がない。テストの結果を比べる設定か、ない理由（none）を書く PR を、先にユーザーにマージしてもらうこと"
+      elif has("jobs") then
+        if (.jobs | type) != "array" or (.jobs | length) == 0 or any(.jobs[]; type != "string") then "merge-gate.json の results の jobs が正しくない"
+        else [ .jobs[] as $name
+          | [$jobs[] | select(.name == $name)]
+          | if length == 0 then "テストの結果を比べるジョブ「\($name)」が、この PR の CI にない"
+            elif any(.[]; .conclusion == "skipped") then "テストか網羅率が減った（または、減っていないと確かめられない。ジョブ「\($name)」が飛ばされた）。ユーザーが見る PR。減ったものは、CI の results-compare のまとめに出る"
+            elif any(.[]; .conclusion != "success") then "テストの結果を比べるジョブ「\($name)」が成功していない"
+            else empty end
+        ] | .[0] // "" end
+      elif ((.none // "") | tostring | test("[^[:space:]]") | not) then "merge-gate.json の results に、ジョブの名前（jobs）も、ない理由（none）も書かれていない"
+      else "" end' <<<"$pr_jobs" 2>/dev/null)" || deny "PR #$n の CI のジョブが読めないため止めた"
   [ -z "$reason" ] || deny "PR #$n はマージできない：$reason"
 
   # AI レビュー: リポジトリの持ち主のアカウントが書いた、いちばん新しい結果のコメントだけを見る（ほかの人のコメントは信用しない）

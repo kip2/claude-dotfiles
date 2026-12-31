@@ -145,6 +145,8 @@ g "$work/gitlab" remote add origin https://gitlab.com/test/repo.git
 #   link:<パス>（この PR では変えていないが、そのパスがシンボリックリンク）/ addlink:<パス>・modlink:<パス>・mvlink:<パス>（この PR がリンクを足した・ふつうのファイルをリンクに変えたかリンク先を変えた・リンクの名前を変えた）/ rmlink・rmlink:<パス>（リンクを消した）/ sub:<パス>（そのパスのサブモジュールの指すコミットを変えたか、サブモジュールに置き換えた）
 #   nomode・badmode・pathnum・notrunc（ファイルの種類が、ない・知らない値・パスの型が違う・途中までかどうかの欄がない）/ treelack（変えたファイルが一覧にない）/ trunctla（形式検証のジョブはあるが、一覧が途中まで）
 #   othermodes（実行できるファイル・フォルダ・サブモジュール）
+#   resskipped・resfail・resnojob（テストの結果を比べた印のジョブが、飛ばされた・失敗した・ない）/ resunset・resnoreason・resbad・resempty（設定に results がない・理由のない「なし」・ジョブの名前の型が違う・空）/ resnone（理由のある「なし」。通る）
+#   respush（push の CI では印が飛ばされる。通る）/ resonlypush・respushonly（印が push の CI にしかない・PR の CI がない）/ resrerun（この PR の CI が 2 回あり、片方で印が飛ばされた）
 #   nochanged・labelstr・nodraft・evnum（項目が欠けた・型が違う応答）
 #   otherbranch（別のブランチの PR の CI）/ cidispatch（手で流した CI だけ）
 # gh pr view（gh pr merge の前に、向き先が batch/ かを確かめる）は FAKE_PRVIEW で PR の状態を切り替える：
@@ -266,6 +268,9 @@ case "$2" in
     esac
     printf '{"state":"%s","draft":%s,"base":{"ref":"%s","repo":{"default_branch":"%s"}},"head":{"ref":"%s","sha":"%s","repo":{"full_name":"%s"}}%s%s}\n' \
       "$st" "$draft" "$base" "${default:-develop}" "$head" "$sha" "$owner" "$extra" "$cf" ;;
+  repos/*/actions/runs/4/jobs*) # push の CI。段階のジョブは全部成功し、印のジョブは、PR ではないので飛ばされる
+    kept=skipped; [ "$pr" != resonlypush ] || kept=success
+    printf '{"jobs":[{"name":"unit","conclusion":"success"},{"name":"integration","conclusion":"success"},{"name":"formal","conclusion":"success"},{"name":"static","conclusion":"success"},{"name":"secrets","conclusion":"success"},{"name":"results-kept","conclusion":"%s"}]}\n' "$kept" ;;
   repos/*/actions/runs/3/jobs*) echo '{"jobs":[{"name":"other","conclusion":"success"}]}' ;; # 別のワークフロー
   repos/*/actions/runs/*/jobs*)
     unit=success
@@ -274,6 +279,13 @@ case "$2" in
       jobskipped) unit=skipped ;;
       jobfail) unit=failure ;;
     esac
+    kept=success
+    case "$pr" in
+      resskipped) kept=skipped ;;
+      resfail) kept=failure ;;
+      resrerun) case "$2" in */runs/1/*) kept=skipped ;; esac ;;
+    esac
+    case "$pr" in resnojob | resonlypush | resnone) ;; *) printf '{"jobs":[{"name":"results-base","conclusion":"success"},{"name":"results-kept","conclusion":"%s"}]}\n' "$kept" ;; esac
     [ "$pr" = nojob ] || printf '{"jobs":[{"name":"unit","conclusion":"%s"}]}\n' "$unit"
     echo '{"jobs":[{"name":"integration","conclusion":"success"},{"name":"formal","conclusion":"success"},{"name":"static","conclusion":"success"},{"name":"secrets","conclusion":"success"}]}' ;;
   repos/*/git/trees/*)
@@ -306,7 +318,15 @@ case "$2" in
       nosecrets) secrets='{"none":"要らない"}' ;;
       specrun | trunctla) formal='{"jobs":["formal"]}' ;;
     esac
-    m="$(printf '{"version":1,"protect":["guarded/","deep/er/"],"stages":{"unit":%s,"integration":{"jobs":["integration"]},"formal":%s,"static":{"jobs":["static"]},"secrets":%s}}' "$unit" "$formal" "$secrets")"
+    results=',"results":{"jobs":["results-kept"],"run":"x","coverage":true}'
+    case "$pr" in
+      resunset) results='' ;;
+      resnone | retargetpush) results=',"results":{"none":"測る仕組みがない"}' ;;
+      resnoreason) results=',"results":{"none":" "}' ;;
+      resbad) results=',"results":{"jobs":[1]}' ;;
+      resempty) results=',"results":{"jobs":[]}' ;;
+    esac
+    m="$(printf '{"version":1,"protect":["guarded/","deep/er/"],"stages":{"unit":%s,"integration":{"jobs":["integration"]},"formal":%s,"static":{"jobs":["static"]},"secrets":%s}%s}' "$unit" "$formal" "$secrets" "$results")"
     [ "$pr" != badmanifest ] || m='{"version":1,'
     printf '{"content":"%s"}\n' "$(printf '%s' "$m" | base64 -w0)" ;;
   repos/*/issues/*/comments*)
@@ -352,7 +372,9 @@ case "$2" in
       cidispatch) o='{"workflow_runs":[{"id":1,"status":"completed","conclusion":"success","event":"workflow_dispatch"}]}' ;;
       retargetok | retargettwice) o='{"workflow_runs":['"$ok"',{"id":2,"status":"completed","conclusion":"success","created_at":"2026-01-01T03:00:00Z"}]}' ;;
       retargetother) o='{"workflow_runs":['"$ok"',{"id":3,"status":"completed","conclusion":"success","created_at":"2026-01-01T03:00:00Z"}]}' ;;
-      retargetpush) o='{"workflow_runs":[{"id":1,"status":"completed","conclusion":"success","event":"push"}]}' ;;
+      respush | resonlypush) o='{"workflow_runs":['"$ok"',{"id":4,"status":"completed","conclusion":"success","event":"push"}]}' ;;
+      resrerun) o='{"workflow_runs":['"$ok"',{"id":2,"status":"completed","conclusion":"success"}]}' ;;
+      retargetpush | respushonly) o='{"workflow_runs":[{"id":1,"status":"completed","conclusion":"success","event":"push"}]}' ;;
       *) o='{"workflow_runs":['"$ok"',{"id":2,"status":"completed","conclusion":"skipped"}]}' ;;
     esac
     jq -c --arg hb "$hb" --arg hr "$hr" '.workflow_runs |= map({event:"pull_request",created_at:"2026-01-01T01:00:00Z",head_branch:$hb,head_repository:{full_name:$hr}} + .)' <<<"$o" ;;
@@ -434,6 +456,17 @@ check() { # check <ALLOW|PASS|DENY|ASK> <plain|empty|main|develop|feature|gitlab
     printf 'FAIL  %-5s [%-7s] %s（期待値 %s）\n' "$got" "$where" "$cmd" "$expect"
     fail=1
   fi
+}
+
+says() { # says <場所> <コマンド> <理由に含むべき文字列> ： 止めて、その理由を出すか
+  local out
+  total=$((total + 1))
+  if [ -n "${SHARD:-}" ] && [ $((total % ${SHARD#*/})) -ne "${SHARD%/*}" ]; then return 0; fi
+  ran=$((ran + 1))
+  out=$(jq -n --arg c "$2" --arg d "$work/$1" '{tool_input:{command:$c},cwd:$d}' | HOME="$work/home" bash "$hook") || out=""
+  if jq -e --arg t "$3" '.hookSpecificOutput | .permissionDecision == "deny" and (.permissionDecisionReason | contains($t))' <<<"$out" >/dev/null 2>&1; then
+    printf 'ok    理由  [%-7s] %s\n' "$1" "$3"
+  else printf 'FAIL  理由  [%-7s] %s（実際: %s）\n' "$1" "$3" "$out"; fail=1; fi
 }
 
 check_mcp() { # check_mcp <ALLOW|DENY> <渡す値> ： Bash のほかのツール（MCP のブラウザなど）
@@ -900,6 +933,26 @@ for s in baserelease hold nomanifest badmanifest nounit nonenoreason nosecrets n
   echo "  （PR の状態: $s）"
   pr_state "$s"
   check DENY auto "$M"
+done
+# テストの結果: main より減っていない印（results-kept）が、この PR の CI で成功しているときだけ通す
+for s in resskipped resfail resnojob resunset resnoreason resbad resempty resonlypush respushonly resrerun; do
+  echo "  （PR の状態: $s）"
+  pr_state "$s"
+  check DENY auto "$M"
+done
+for s in resnone respush; do
+  echo "  （PR の状態: $s）"
+  pr_state "$s"
+  check PASS auto "$M"
+done
+# 印がないときは、ユーザーが見る PR だと分かる文で止める
+pr_state resskipped
+says auto "$M" "テストか網羅率が減った"
+pr_state resunset
+says auto "$M" "results がない"
+for s in resbad resempty; do
+  pr_state "$s"
+  says auto "$M" "results の jobs が正しくない"
 done
 pr_state ok
 # 見張るファイル（か、その上のフォルダ）がリンクなら、この PR で変えていなくても、ユーザーに回す

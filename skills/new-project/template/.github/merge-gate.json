@@ -7,5 +7,6 @@
     "formal": { "jobs": ["formal"], "run": "bash .github/ci/formal.sh" },
     "static": { "jobs": ["static"], "run": "bash .github/ci/static.sh" },
     "secrets": { "jobs": ["secrets"], "run": "bash .github/ci/secrets.sh" }
-  }
+  },
+  "results": { "none": "まだ実装がない。最初のテストと一緒に、none を消して jobs・run・coverage を書く" }
 }

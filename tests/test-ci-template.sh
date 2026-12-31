@@ -62,6 +62,119 @@ echo 'true' >"$r/bad.sh"; g add -A
 conf '.stages.secrets = {none:"要らない"}'
 expect "秘密の検査は none にできない" ng "none にできない" stage secrets
 
+echo "--- テストの結果を比べる ---"
+# 向き先の版と PR を合わせたコミットを作り、ci.yml のジョブの run を、そのまま順番に流す
+m="$work/m"; git init -q -b develop "$m"
+mg() { git -C "$m" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false "$@"; }
+mconf() { jq "$1" "$m/.github/merge-gate.json" >"$work/conf" && cp "$work/conf" "$m/.github/merge-gate.json"; }
+steps() { # steps <ジョブ> ： 向き先の ci.yml から、そのジョブの 1 行の run を順番に出す
+  awk -v j="  $1:" '$0 == j { on = 1; next } on && /^  [^ #]/ { on = 0 } on && sub(/^        run: /, "")' "$m/.github/workflows/ci.yml"
+}
+job() { # job <ジョブ> ： 合わせた版（$merge）を新しく取り出して、run を流す
+  local d; d="$(mktemp -d "$work/job.XXXX")"
+  git clone -q "$m" "$d/c" 2>/dev/null; git -C "$d/c" fetch -q origin "$merge" 2>/dev/null; git -C "$d/c" checkout -q --detach "$merge" || return 9
+  : >"$work/out"; : >"$work/sum"
+  steps "$1" >"$d/steps"; [ -s "$d/steps" ] || { echo "ci.yml に $1 の run がない"; return 9; }
+  (cd "$d/c" && GITHUB_SHA="$merge" GITHUB_OUTPUT="$work/out" GITHUB_STEP_SUMMARY="$work/sum" OUT="$res/${1#results-}" BASE="$res/base" HEAD="$res/head"
+    export GITHUB_SHA GITHUB_OUTPUT GITHUB_STEP_SUMMARY OUT BASE HEAD
+    while IFS= read -r line; do bash -e -c "$line" </dev/null || exit 1; done <"$d/steps") # CI と同じく、1 つずつ別の bash で流す
+}
+merged() { # merged <名前> ： 今のブランチを develop に合わせたコミットを作る（GitHub が PR ごとに作るものと同じ形）
+  mg add -A; mg commit -q -m "$1"; mg branch -q "pr-$1"; mg switch -q --detach develop
+  mg merge -q --no-ff -m merge "pr-$1"; merge="$(mg rev-parse HEAD)"; mg branch -q "merge-$1"; mg switch -q develop; res="$work/res-$1"
+}
+all() { job results-base && job results-head && job results-compare; }
+kept() { grep -qx 'kept=true' "$work/out"; }
+echo x >"$m/README.md"; mg add -A; mg commit -q -m init; mg switch -q -c feature/ci
+bash "$install" "$m" >/dev/null
+expect "測る手順と比べる道具も写る" ok "" test -f "$m/.github/ci/compare-results.py" -a -f "$m/.github/ci/results.sh"
+merged ci
+mg merge -q --ff-only pr-ci
+mv "$m/.github/ci/results.sh" "$work/results.sh.keep"; mg add -A; mg commit -q -m "まだない"
+mg switch -q -c feature/ci2; cp "$work/results.sh.keep" "$m/.github/ci/results.sh"; merged ci2
+expect "測る手順を入れる PR（向き先にまだない）は、失敗にしない" ok "" all
+expect "測る手順を入れる PR には、印が付かない" ng "" kept
+mg merge -q --ff-only pr-ci2
+# テストの代わりに、tests/ のファイルの名前を JUnit の形で出す
+cat >"$m/run-tests.sh" <<'RUN'
+cat VERSION
+mv "$OUT/root" "$OUT/root.cleaned" 2>/dev/null || true # 測る道具が、始めに $OUT を空にすることがある
+{ echo '<testsuites>'; for f in tests/*; do echo "<testcase classname=\"t\" name=\"$f\"/>"; done; echo '</testsuites>'; } >"$OUT/tests.xml"
+for f in *.js; do echo "SF:$PWD/$f"; awk '{ print "DA:" NR "," $1 }' "$f"; echo end_of_record; done >"$OUT/lcov.info" # .js の各行が、通った回数
+[ ! -e broken ]
+RUN
+mkdir -p "$m/tests"; echo 1 >"$m/tests/one"; echo 1 >"$m/tests/two"; echo 版は向き先 >"$m/VERSION"
+printf '1\n1\n' >"$m/a.js"; printf '1\n1\n' >"$m/b.js"
+mconf '.results = {jobs:["results-kept"], run:"bash run-tests.sh", coverage:true}'; mg add -A; mg commit -q -m tests
+mg switch -q -c feature/add; echo 版はPR >"$m/VERSION"; echo 1 >"$m/tests/three"; merged add
+expect "向き先のジョブは、向き先の版で流れる" ok "版は向き先" job results-base
+expect "PR のジョブは、合わせた版で流れる" ok "版はPR" job results-head
+job results-compare >/dev/null 2>&1
+expect "減っていなければ、印を付ける" ok "" kept
+expect "減っていないことが、まとめに出る" ok "減っていない" cat "$work/sum"
+mg switch -q -c feature/less develop; mv "$m/tests/two" "$work/"; merged less
+expect "テストが減っても、CI は失敗にしない" ok "" all
+expect "テストが減ったら、印を付けない" ng "" kept
+expect "消えたテストの名前が、まとめに出る" ok "tests/two" cat "$work/sum"
+mg switch -q -c feature/rmsrc develop; mv "$m/b.js" "$work/"; merged rmsrc; all >/dev/null 2>&1
+expect "ソースを消した PR は、網羅率が減ったとみなさない" ok "" kept
+mg switch -q -c feature/dilute develop; { printf '1\n0\n'; for _ in $(seq 1 200); do echo 1; done; } >"$m/b.js"; merged dilute; all >/dev/null 2>&1
+expect "書き換えた行が通らなくなっても、割合が 1 ポイントまでなら通る" ok "" kept
+printf '# 0\n1\n1\n' >"$m/c.js"; sed -i 's/{ print "DA:" NR "," $1 }/$1 != "#" { print "DA:" NR "," (NR == 2 \&\& lost \&\& FILENAME == "c.js" ? 0 : $1) }/; s/awk /awk -v lost="$([ ! -e lost ] || echo 1)" /' "$m/run-tests.sh"; mg add -A; mg commit -q -m c
+mg switch -q -c feature/shift; echo 1 >"$m/lost"; { cat "$work/m/c.js"; for _ in $(seq 1 200); do echo 1; done; } >"$work/c.js"; cp "$work/c.js" "$m/c.js"; merged shift; all >/dev/null 2>&1
+expect "通る行を足しても、残っている行が通らなくなれば、印を付けない" ng "" kept
+expect "本物の差分で、残っている行だけを数える" ok "- c.js: 2/2 行 → 201/202 行（残っている行のうち、通らなくなった 1 行）" cat "$work/sum"
+expect "変えていないファイルは、減ったとみなさない" ng "" grep -q "変えていないファイル" "$work/sum"
+mg switch -q -c feature/lower develop; printf '1\n0\n' >"$m/b.js"; merged lower; all >/dev/null 2>&1
+expect "網羅率が下がったら、印を付けない" ng "" kept
+expect "下がったファイルが、リポジトリの中のパスで出る" ok "- b.js: 2/2 行" cat "$work/sum"
+mg switch -q -c feature/tool develop; echo 'raise SystemExit(0)' >"$m/.github/ci/compare-results.py"; echo 'echo kept=true >>"$GITHUB_OUTPUT"' >"$m/.github/ci/results.sh"; merged tool
+mkdir -p "$res"; cp -r "$work/res-less/." "$res/"; job results-compare >/dev/null 2>&1
+expect "比べる道具は、PR のものではなく、向き先のものを使う" ng "" kept
+expect "向き先の道具で比べている" ok "tests/two" cat "$work/sum"
+mg switch -q -c feature/fail develop; echo 1 >"$m/broken"; merged fail
+expect "PR 側のテストが失敗しても、比べるところまで進む" ok "" all
+expect "PR 側のテストが失敗したら、印を付けない" ng "" kept
+res="$work/res-nothing"
+expect "結果がまるごとなくても、失敗にしない" ok "" job results-compare
+expect "結果がまるごとなければ、印を付けない" ng "" kept
+merge="$(mg rev-parse develop)"
+expect "合わせたコミットでなければ、向き先のジョブは失敗する" ng "" job results-base
+mg switch -q develop; mconf '.results = {none:"理由"}'; mg add -A; mg commit -q -m none
+mg switch -q -c feature/none; echo 1 >"$m/x"; merged none
+expect "none のリポジトリでは、理由を出して測らない" ok "なし: 理由" job results-base
+expect "none のリポジトリでも、失敗しない" ok "" all
+expect "none のリポジトリには、印を付けない" ng "" kept
+yml="$r/.github/workflows/ci.yml"
+body() { awk -v j="  $1:" '$0 == j { on = 1; next } on && /^  [^ ]/ { exit } on' "$yml"; }
+expect "印のジョブは、比べるジョブが「減っていない」と答えたときだけ動く" ok "    if: github.event_name == 'pull_request' && needs.results-compare.outputs.kept == 'true'" body results-kept
+expect "印のジョブは、比べるジョブを待つ" ok "    needs: [results-compare]" body results-kept
+expect "比べるジョブは、2 つの測るジョブを待つ" ok "    needs: [results-base, results-head]" body results-compare
+# ジョブの間の受け渡し。向き先と PR を取り違えると、比べる向きが逆になる
+for s in base head; do
+  expect "results-$s は、測った所から、自分の名前で残す" ok "OUT: \${{ runner.temp }}/results name: results-$s path: | \${{ runner.temp }}/results/status \${{ runner.temp }}/results/root \${{ runner.temp }}/results/tests.xml \${{ runner.temp }}/results/lcov.info" \
+    bash -c 'grep -v "^ *#\|uses:\|with:$" | sed -n "/OUT:/,\$p" | tr -s " \n" " "' < <(body "results-$s")
+  expect "results-compare は、results-$s を、その名前の所に置く" ok "name: results-$s path: \${{ runner.temp }}/results/$s " bash -c 'tr -s " \n" " "' < <(body results-compare)
+done
+expect "results-compare は、向き先と PR を正しい順で渡す" ok "BASE: \${{ runner.temp }}/results/base HEAD: \${{ runner.temp }}/results/head" bash -c 'tr -s " \n" " "' < <(body results-compare)
+expect "比べた答えを、印のジョブに渡す" ok "outputs: kept: \${{ steps.compare.outputs.kept }}" bash -c 'tr -s " \n" " "' < <(body results-compare)
+expect "比べる手順に、答えを読むための id がある" ok "id: compare run: if" bash -c 'tr -s " \n" " "' < <(body results-compare)
+expect "前のジョブが失敗しても動くのは ci-ok だけ" ok "1" grep -c 'always()\|failure()\|cancelled()' "$yml"
+for f in ci/results.sh ci/compare-results.py ci/run.sh workflows/ci.yml; do
+  expect "本体とひな形が同じ: $f" ok "" cmp "$base/skills/new-project/template/.github/$f" "$repo/.github/$f"
+done
+expect "もう CI があるリポジトリにも、測る手順と比べる道具を写す" ok "" test -f "$work/own/.github/ci/compare-results.py" -a -f "$work/own/.github/ci/results.sh"
+expect "もう CI があるリポジトリに、足すジョブを伝える" ok "results-kept" bash "$install" "$work/own"
+# 前のひな形（results のない ci.yml と run.sh）を入れたリポジトリ
+old="$work/old"; git init -q -b feature/ci "$old"; bash "$install" "$old" >/dev/null
+expect "今のひな形なら、更新は要らない" ng "" bash -c 'bash "$1" "$2" | grep "前のひな形"' _ "$install" "$old"
+sed -i '/results-/d' "$old/.github/workflows/ci.yml"; sed -i 's/ | grep -vxF [^|]*|/ |/' "$old/.github/ci/run.sh"
+expect "前のひな形の ci.yml には、足すジョブを伝える" ok "4 つのジョブ" bash "$install" "$old"
+expect "前のひな形の run.sh は、差し替えるよう伝える" ok "ci/run.sh を" bash "$install" "$old"
+printf 'on:\n  pull_request:\njobs: {}\n' >"$old/.github/workflows/e2e.yml"
+expect "ほかの CI もあるときも、前のひな形の run.sh を伝える" ok "ci/run.sh を" bash "$install" "$old"
+expect "ひな形を使っていないリポジトリには、差し替えを求めない" ng "" bash -c 'bash "$1" "$2" | grep "前のひな形"' _ "$install" "$work/own"
+
 echo "--- 形式検証 ---"
 mkdir -p "$r/docs/spec"
 model() { # model <不変条件の上限>

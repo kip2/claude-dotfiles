@@ -29,7 +29,7 @@ run_stage() {
   [ -n "$none" ] || die "$s に run も none（ない理由）も書かれていない"
   [ "$s" != secrets ] || die "秘密の検査（secrets）は none にできない"
   if [ "$s" = unit ]; then
-    code="$(git ls-files | grep -E "$CODE_RE" | sed -n 1p || true)"
+    code="$(git ls-files | grep -vxF .github/ci/compare-results.py | grep -E "$CODE_RE" | sed -n 1p || true)" # 関門の道具は数えない
     [ -z "$code" ] || die "コード（$code など）があるのに、単体テストが none になっている（$none）"
   fi
   if [ "$s" = formal ]; then
