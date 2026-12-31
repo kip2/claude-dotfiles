@@ -17,6 +17,7 @@ description: 自分のリポジトリの PR を、マージの関門（テスト
 
 - `.github/`・`.claude/`・`.githooks/`・`CLAUDE.md`、テストと品質チェックの設定（`conftest.py`・`pyproject.toml`・`jest.config.*` など）、`merge-gate.json` の `protect` に書いた場所を変える PR
 - テストか形式検証の仕様を消す PR、`package.json` の `scripts` か、テストと点検の欄（`jest`・`eslintConfig` など）を変える PR
+- 上のファイルや `package.json` が、シンボリックリンクになっている PR（その PR で変えていなくても）、リンクを足す・変える PR、リンクかどうかを確かめられない PR
 - リリース（既定のブランチが develop のリポジトリの main 向け）、`hold` のラベルが付いた PR
 
 これに当たる PR も、レビューの結果まで書いてから、ユーザーにマージを頼む。

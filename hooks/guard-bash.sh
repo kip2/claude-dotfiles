@@ -1460,7 +1460,8 @@ pkg_checks() { # pkg_checks <owner/repo> <ref> <パス>
 #   4. CI: その SHA の GitHub Actions の実行が 1 つ以上あり、全部が完了・成功（skipped と neutral は可）。
 #      テスト（7）に数えるのは、いまの向き先になったあとの、この PR の実行（と push の実行）だけ
 #   5. 向き先より遅れていない（向き先の最新を含む）
-#   6. ユーザーが見るファイル（REVIEW_PATHS_RE、merge-gate.json の protect、テストと仕様の削除、package.json の scripts とテスト・点検の欄）を変えていない
+#   6. ユーザーが見るファイル（REVIEW_PATHS_RE、merge-gate.json の protect、テストと仕様の削除、package.json の scripts とテスト・点検の欄）を変えていない。
+#      見張るファイルがシンボリックリンクになっていない。リンクを足していない・変えていない
 #   7. テスト: 向き先のブランチの .github/merge-gate.json に書かれた、単体・結合・形式検証・静的な点検・秘密の検査の
 #      ジョブが、全部成功している（skipped は不可）。仕様のファイルがあるのに、形式検証を「なし」にはできない
 #   8. AI レビュー: リポジトリの持ち主が書いた、その SHA のレビュー結果のコメントがあり、2 つのレビュー役の観点がそろい、重大な指摘が残っていない（review-gate.jq）
@@ -1539,10 +1540,11 @@ merge_gate() {
   # GitHub が返すファイルは 3000 件まで。返ってきた数が PR の件数と違えば、見落としがあるので止める
   reason="$(jq -rs --argjson pr "$pr" '(add // [] | length) as $got | ($pr.changed_files // $got) | if . == $got then "" else "変更したファイル（\(.) 件）を全部は読めない（\($got) 件）" end' <<<"$files" 2>/dev/null)" || deny "PR #$n の変更したファイルが読めないため止めた"
   [ -z "$reason" ] || deny "PR #$n はマージできない：$reason"
+  # protect の場所の上のフォルダと同じ名前が出るのは、リンクかサブモジュール（ふつうのフォルダは、中のファイルの名前で出る）
   bad="$(jq -rs --arg review "$REVIEW_PATHS_RE" --arg tests "$TEST_DIRS_RE" --arg specs "$SPEC_FILES_RE" --argjson m "$manifest" '
     (add // [])[]
     | select(
-        ([.filename, (.previous_filename // empty)] | any(. as $f | test($review) or any(($m.protect // [])[]; . as $p | $f | startswith($p))))
+        ([.filename, (.previous_filename // empty)] | any(. as $f | test($review) or any(($m.protect // [])[]; . as $p | ($f | startswith($p)) or ($p | startswith($f + "/")))))
         or (.status == "removed" and (.filename | test($tests)))
         or (.status == "renamed" and ((.previous_filename // "") | test($specs) or test("(^|/)package\\.json$")))
         or (.status == "removed" and (.filename | test("(^|/)package\\.json$")))
@@ -1550,6 +1552,21 @@ merge_gate() {
       )
     | .filename' <<<"$files" 2>/dev/null)" || deny "PR #$n の変更したファイルが読めないため止めた"
   [ -z "$bad" ] || deny "PR #$n はユーザーが見る PR（CI・安全設定・品質チェックの設定を変える、またはテストか仕様を消す）：$(printf '%s\n' "$bad" | paste -sd ' ' -)。マージはユーザーが行う"
+
+  # 見張るファイルか、protect の場所の上のフォルダがシンボリックリンクなら、この PR で変えていなくても止める（中身の変更が、見張る名前では見えないため）。
+  # リンク先は調べず、この PR が足した・変えたリンクは全部止める。一覧が途中まで・種類（mode）が分からない・変えたファイルが一覧にないときも止める
+  tree="$(gh_get "repos/$repo/git/trees/$sha?recursive=1")" || deny "PR #$n のファイルの一覧を GitHub から読めないため止めた"
+  [ -n "$tree" ] || deny "PR #$n のファイルの一覧が空なので止めた"
+  bad="$(jq -r --arg review "$REVIEW_PATHS_RE" --argjson m "$manifest" --slurpfile files <(printf '%s' "$files") '
+    if (.tree | type) != "array" or .truncated != false then error("tree") else . end
+    | (.tree | map(if (.path | type) == "string" and ((.mode // "") | IN("100644", "100755", "100664", "040000", "160000", "120000")) then {key: .path, value: .mode} else error("mode") end) | from_entries) as $mode
+    | ([$files[][] | select(.status != "removed") | .filename] | map(if $mode[.] then {key: ., value: true} else error("missing") end) | from_entries) as $changed
+    | $mode | to_entries[] | select(.value == "120000") | .key
+    | select($changed[.] or test("(^|/)package\\.json$") or test($review)
+        or (. as $f | any(($m.protect // [])[]; . as $p | ($f | startswith($p)) or ($p | startswith($f + "/")))))
+    | @json' <<<"$tree" 2>/dev/null)" \
+    || deny "PR #$n のファイルの種類（シンボリックリンクかどうか）を確かめられないため止めた。マージはユーザーが行う"
+  [ -z "$bad" ] || deny "PR #$n はユーザーが見る PR（見張るファイルがシンボリックリンクになっているか、この PR がリンクを足した・変えた）：$(printf '%s\n' "$bad" | paste -sd ' ' -)。マージはユーザーが行う"
 
   # package.json の scripts と、テスト・点検の欄。足したものは、どの欄もないときだけ通す
   local pkg st
@@ -1568,8 +1585,6 @@ merge_gate() {
     [[ "$id" =~ ^[0-9]+$ ]] || continue
     jobs+="$(gh_get "repos/$repo/actions/runs/$id/jobs?per_page=100" --paginate)" || deny "PR #$n の CI のジョブを GitHub から読めないため止めた"
   done
-  tree="$(gh_get "repos/$repo/git/trees/$sha?recursive=1")" || deny "PR #$n のファイルの一覧を GitHub から読めないため止めた"
-  [ -n "$tree" ] || deny "PR #$n のファイルの一覧が空なので止めた"
   specs="$(jq -r --arg re "$SPEC_FILES_RE" 'if (.tree | type) != "array" then error("tree") elif .truncated then "（ファイルが多すぎて、仕様の有無を確かめられない）" else ([.tree[].path | select(test($re)) | select(test("(^|/)(node_modules|vendor)/") | not)] | .[0] // "") end' <<<"$tree" 2>/dev/null)" \
     || deny "PR #$n のファイルの一覧が読めないため止めた"
   reason="$(jq -rs --argjson m "$manifest" --arg specs "$specs" '

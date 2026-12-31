@@ -142,6 +142,9 @@ g "$work/gitlab" remote add origin https://gitlab.com/test/repo.git
 #   eventsfail・otherprfail（読めない）/ runsnodate（時刻がない）/ otherpr・otherprold（同じ元のブランチの別の PR が、同じコミット・違うコミット）
 #   forkrun（フォークの PR の CI）/ baseforce（向き先が強制 push された）/ evempty・evobj・evbad・selfmissing・treeempty（応答の形が変）
 #   hold2（大文字の Hold）/ pkgbig（package.json が大きすぎて中身が返らない）
+#   link:<パス>（この PR では変えていないが、そのパスがシンボリックリンク）/ addlink:<パス>・modlink:<パス>・mvlink:<パス>（この PR がリンクを足した・ふつうのファイルをリンクに変えたかリンク先を変えた・リンクの名前を変えた）/ rmlink・rmlink:<パス>（リンクを消した）/ sub:<パス>（そのパスのサブモジュールの指すコミットを変えたか、サブモジュールに置き換えた）
+#   nomode・badmode・pathnum・notrunc（ファイルの種類が、ない・知らない値・パスの型が違う・途中までかどうかの欄がない）/ treelack（変えたファイルが一覧にない）/ trunctla（形式検証のジョブはあるが、一覧が途中まで）
+#   othermodes（実行できるファイル・フォルダ・サブモジュール）
 #   nochanged・labelstr・nodraft・evnum（項目が欠けた・型が違う応答）
 #   otherbranch（別のブランチの PR の CI）/ cidispatch（手で流した CI だけ）
 # gh pr view（gh pr merge の前に、向き先が batch/ かを確かめる）は FAKE_PRVIEW で PR の状態を切り替える：
@@ -214,6 +217,12 @@ case "$2" in
       mvspec) echo '[{"filename":"vendor/Model.tla","previous_filename":"docs/Model.tla","status":"renamed"}]' ;;
       subclaude) echo '[{"filename":"sub/.claude/settings.json","status":"added"}]' ;;
       file:*) jq -cn --arg f "${pr#file:}" '[{filename:$f,status:"modified"}]' ;;
+      addlink:*) jq -cn --arg f "${pr#addlink:}" '[{filename:"src/app.ts",status:"modified",additions:3,deletions:1},{filename:$f,status:"added",additions:1,deletions:0}]' ;;
+      modlink:*) jq -cn --arg f "${pr#modlink:}" '[{filename:$f,status:"modified",additions:1,deletions:1}]' ;;
+      mvlink:*) jq -cn --arg f "${pr#mvlink:}" '[{filename:$f,previous_filename:"src/old.ts",status:"renamed",additions:0,deletions:0}]' ;;
+      rmlink:*) jq -cn --arg f "${pr#rmlink:}" '[{filename:$f,status:"removed",additions:0,deletions:1}]' ;;
+      sub:*) jq -cn --arg f "${pr#sub:}" '[{filename:$f,status:"modified",additions:1,deletions:1}]' ;;
+      rmlink) echo '[{"filename":"src/link.ts","status":"removed","additions":0,"deletions":1}]' ;;
       jestconf) echo '[{"filename":"jest.config.js","status":"modified"}]' ;;
       rmpytest) echo '[{"filename":"src/test_app.py","status":"removed"}]' ;;
       subpkg) echo '[{"filename":"packages/a/package.json","status":"modified"}]' ;;
@@ -268,12 +277,25 @@ case "$2" in
     [ "$pr" = nojob ] || printf '{"jobs":[{"name":"unit","conclusion":"%s"}]}\n' "$unit"
     echo '{"jobs":[{"name":"integration","conclusion":"success"},{"name":"formal","conclusion":"success"},{"name":"static","conclusion":"success"},{"name":"secrets","conclusion":"success"}]}' ;;
   repos/*/git/trees/*)
+    # ふつうは、変更したファイルの一覧にあるもの（消したものを除く）と、ほかの 2 つのファイルがある
+    t="$("$0" api "repos/x/y/pulls/7/files" | jq -cs '{truncated:false, tree: ([(add // [])[] | select(.status != "removed") | .filename] + ["src/app.ts", "node_modules/x/a.tla"]
+      | unique | map({path: ., mode: "100644", type: "blob"}))}')"
+    tj() { jq -c "$@" <<<"$t"; }
     case "$pr" in
       treefail) exit 1 ;;
       treeempty) ;;
-      treetrunc) echo '{"truncated":true,"tree":[]}' ;;
-      specnone | specrun) echo '{"truncated":false,"tree":[{"path":"src/app.ts"},{"path":"docs/Model.tla"}]}' ;;
-      *) echo '{"truncated":false,"tree":[{"path":"src/app.ts"},{"path":"node_modules/x/a.tla"}]}' ;;
+      treetrunc | trunctla) tj '.truncated = true' ;;
+      specnone | specrun) tj '.tree += [{path:"docs/Model.tla",mode:"100644"}]' ;;
+      link:*) tj --arg f "${pr#link:}" '.tree += [{path:$f,mode:"120000",type:"blob"}]' ;;
+      addlink:* | modlink:* | mvlink:*) tj --arg f "${pr#*:}" '(.tree[] | select(.path == $f)).mode = "120000"' ;;
+      sub:*) tj --arg f "${pr#sub:}" '(.tree[] | select(.path == $f)).mode = "160000"' ;;
+      nomode) tj 'del(.tree[0].mode)' ;;
+      notrunc) tj 'del(.truncated)' ;;
+      badmode) tj '.tree[0].mode = "120001"' ;;
+      pathnum) tj '.tree += [{path:1,mode:"100644"}]' ;;
+      treelack) tj '.tree |= map(select(.path != "src/app.ts"))' ;;
+      othermodes) tj '.tree += [{path:"src",mode:"040000"},{path:"src/run.sh",mode:"100755"},{path:"deps/x",mode:"160000"}]' ;;
+      *) printf '%s\n' "$t" ;;
     esac ;;
   repos/*/contents/.github/merge-gate.json\?ref=refs/heads/*)
     unit='{"jobs":["unit"]}'; formal='{"none":"仕様がない"}'; secrets='{"jobs":["secrets"]}'
@@ -282,9 +304,9 @@ case "$2" in
       nonenoreason) unit='{"none":" "}' ;;
       nounit) unit=null ;;
       nosecrets) secrets='{"none":"要らない"}' ;;
-      specrun) formal='{"jobs":["formal"]}' ;;
+      specrun | trunctla) formal='{"jobs":["formal"]}' ;;
     esac
-    m="$(printf '{"version":1,"protect":["guarded/"],"stages":{"unit":%s,"integration":{"jobs":["integration"]},"formal":%s,"static":{"jobs":["static"]},"secrets":%s}}' "$unit" "$formal" "$secrets")"
+    m="$(printf '{"version":1,"protect":["guarded/","deep/er/"],"stages":{"unit":%s,"integration":{"jobs":["integration"]},"formal":%s,"static":{"jobs":["static"]},"secrets":%s}}' "$unit" "$formal" "$secrets")"
     [ "$pr" != badmanifest ] || m='{"version":1,'
     printf '{"content":"%s"}\n' "$(printf '%s' "$m" | base64 -w0)" ;;
   repos/*/issues/*/comments*)
@@ -878,6 +900,32 @@ for s in baserelease hold nomanifest badmanifest nounit nonenoreason nosecrets n
   echo "  （PR の状態: $s）"
   pr_state "$s"
   check DENY auto "$M"
+done
+pr_state ok
+# 見張るファイル（か、その上のフォルダ）がリンクなら、この PR で変えていなくても、ユーザーに回す
+for f in package.json packages/a/package.json CLAUDE.md vitest.config.ts tests/conftest.py .github .github/workflows/ci.yml .claude sub/.husky \
+  guarded guarded/run.sh deep deep/er deep/er/run.sh; do
+  echo "  （リンクになっているファイル: $f）"
+  pr_state "link:$f"
+  check DENY auto "$M"
+done
+# リンクを足す・変える PR は、名前に関わらず回す。ファイルの種類が分からないときも通さない
+for s in addlink:src/link.ts addlink:docs/a.md $'addlink:\n' modlink:src/app.ts mvlink:src/new.ts notrunc nomode badmode pathnum treelack trunctla; do
+  echo "  （PR の状態: $s）"
+  pr_state "$s"
+  check DENY auto "$M"
+done
+# protect の場所（か、その上のフォルダ）そのものを消す・サブモジュールに置き換える PR も回す
+for s in rmlink:guarded rmlink:deep rmlink:deep/er sub:guarded sub:deep; do
+  echo "  （PR の状態: $s）"
+  pr_state "$s"
+  check DENY auto "$M"
+done
+# 見張らない名前の、前からあるリンクは通す。リンクを消すだけの PR と、リンクでない種類も通す
+for s in link:docs/latest.md link:guardedx link:deeper link:src/package.json.txt rmlink rmlink:guardedx sub:deps/x othermodes; do
+  echo "  （PR の状態: $s）"
+  pr_state "$s"
+  check PASS auto "$M"
 done
 pr_state ok
 # テストと点検の設定は、どの階層でも、ユーザーに回す
