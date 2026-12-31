@@ -67,11 +67,13 @@
 ```json
 "results": {
   "jobs": ["results-kept"],
-  "run": "pnpm install --frozen-lockfile && pnpm vitest run --reporter=junit --outputFile=\"$OUT/tests.xml\" --coverage --coverage.reporter=lcov --coverage.reportsDirectory=\"$OUT\"",
+  "run": "pnpm install --frozen-lockfile && cov=\"$(mktemp -d)\" && pnpm vitest run --reporter=junit --outputFile=\"$OUT/tests.xml\" --coverage --coverage.reporter=lcov --coverage.reportsDirectory=\"$cov\" && cp \"$cov/lcov.info\" \"$OUT/lcov.info\"",
   "coverage": true,
   "slack_lines": 0
 }
 ```
+
+Vitest は、始めに `reportsDirectory` の中身を全部消す。`$OUT` を直接渡すと、手元で `results.sh measure` に渡したフォルダの中身が消えるので、一時フォルダに出してから `lcov.info` だけを写す。ほかの道具でも、書き出し先を空にするものは同じようにする。
 
 測る仕組みがないリポジトリでは `"results": {"none": "理由"}` と書く。理由があれば、名前の一覧だけで通す。`results` を何も書いていなければ止める。どちらも `.github/` の変更なので、ユーザーが認めたことになる。
 
