@@ -1208,8 +1208,9 @@ REVIEW_GATE_JQ="$(dirname "${BASH_SOURCE[0]}")/review-gate.jq"
 WORK_BRANCH_RE='^(feature|fix|docs|chore|refactor|test|ci|batch)/[A-Za-z0-9._/-]+$'
 MERGE_MSG='Claude が PR をマージできるのは、自動化の対象のリポジトリで、マージの関門（テスト・複数の AI レビュー・CI）をすべて通ったときだけ（docs/merge-gate.md）。通らないものはユーザーがマージする'
 # マージにユーザーの確認が要るファイル：CI・安全設定と、品質チェックの設定（どれも CI を甘くできる）
-# リポジトリごとの追加は、.github/merge-gate.json の protect に書く
-REVIEW_PATHS_RE='^(\.github|\.githooks)/|(^|/)\.claude/|(^|/)(CLAUDE\.md|AGENTS\.md|\.mcp\.json|\.npmrc|[Mm]akefile|[Jj]ustfile|Taskfile\.ya?ml|vite\.config\.[^/]+|jest\.config\.[^/]+|\.eslintrc[^/]*|biome\.jsonc?|pytest\.ini|tox\.ini|\.shellcheckrc|eslint\.config\.[^/]+|tsconfig[^/]*\.json|vitest\.config\.[^/]+|playwright\.config\.[^/]+|\.prettierrc[^/]*|\.gitleaks\.toml|\.gitleaksignore|\.gitattributes)$'
+# リポジトリごとの追加は、.github/merge-gate.json の protect に書く。Cargo.toml は、依存を足す変更と見分けられないので入れない
+# フォルダの名前は、リンクやサブモジュールに置き換えたもの（後ろに / が付かない）も拾う
+REVIEW_PATHS_RE='^(\.github|\.githooks)(/|$)|(^|/)(\.claude|\.husky|\.yarn|\.?mise|\.?mise-tasks|_?pytest|sitecustomize|usercustomize)(/|$)|(^|/)(CLAUDE\.md|AGENTS\.md|\.mcp\.json|\.npmrc|[Mm]akefile|\.?[Jj]ustfile|[Tt]askfile(\.dist)?\.ya?ml|(vite|vitest|jest|playwright|cypress)([._-][^/]+)?\.config\.[^/]+|jest[._-][^/]+\.json|\.eslintrc[^/]*|biome\.jsonc?|pytest\.ini|tox\.(ini|toml)|\.?shellcheckrc|eslint\.config\.[^/]+|tsconfig[^/]*\.json|\.prettierrc[^/]*|\.gitleaks\.toml|\.gitleaksignore|\.gitattributes|GNUmakefile|\.pre-commit-config\.yaml|(conftest|setup|_?pytest|sitecustomize|usercustomize)(\.[^/]+)?\.(py|pyc|pyw|so|pyd)|\.pytest\.ini|\.?pytest\.toml|setup\.cfg|pyproject\.toml|noxfile\.py|\.coveragerc|\.?ruff\.toml|\.?mypy\.ini|\.flake8|\.?pylintrc(\.toml)?|pyrightconfig\.json|vitest\.(workspace|setup)\.[^/]+|jest\.setup\.[^/]+|\.mocharc\.[^/]+|karma\.conf\.[^/]+|babel\.config\.[^/]+|\.babelrc[^/]*|\.eslintignore|prettier\.config\.[^/]+|\.prettierignore|\.nycrc[^/]*|nyc\.config\.[^/]+|\.c8rc[^/]*|ava\.config\.[^/]+|\.taprc|\.stylelint(rc[^/]*|ignore)|stylelint\.config\.[^/]+|\.xo-config[^/]*|xo\.config\.[^/]+|\.lintstagedrc[^/]*|lint-staged\.config\.[^/]+|nx\.json|project\.json|turbo\.jsonc?|\.?lefthook[^/]*\.(ya?ml|toml|json)|bunfig\.toml|pnpm-workspace\.yaml|\.pnpmfile\.[^/]+|\.yarnrc(\.ya?ml)?|\.pnp\.[^/]+|\.tool-versions|deno\.jsonc?|\.golangci\.(ya?ml|toml|json)|\.oxlintrc\.jsonc?|\.?mise(\.[^/]+)?\.toml)$'
 # 形式検証の仕様のファイル。あるのに、流すジョブが書かれていなければマージさせない
 SPEC_FILES_RE='\.(tla|als|dfy|qnt|pml|smv|prism|fizz)$'
 # ここにあるファイルを消す（外へ移す）PR も、ユーザーの確認が要る（仕様を消せば、流さずに済んでしまうため、仕様も含める）
@@ -1444,9 +1445,11 @@ is_auto_pr_create() { # is_auto_pr_create <owner/repo>
 
 gh_get() { timeout 8 gh api "$@" 2>/dev/null; } # GitHub への問い合わせ（読み取りだけ）
 
-# package.json の scripts（キーを並べ替えた JSON）。ref はコミットかブランチ
-pkg_scripts() { # pkg_scripts <owner/repo> <ref> <パス>
-  gh_get "repos/$1/contents/$3?ref=$2" | jq -r 'if .encoding == "base64" and .content != "" then .content else error("content") end' | base64 -d | jq -cS '.scripts // {}'
+# package.json の、テストと点検を緩められる欄（キーを並べ替えた JSON）。空の scripts は、ないものとみなす（ほかの欄は、空でも別の設定ファイルを無効にできるので比べる）。ref はコミットかブランチ
+pkg_checks() { # pkg_checks <owner/repo> <ref> <パス>
+  gh_get "repos/$1/contents/$3?ref=$2" | jq -r 'if .encoding == "base64" and .content != "" then .content else error("content") end' | base64 -d | jq -cS '
+    {scripts, workspaces, packageManager, devEngines, volta, pnpm, config, wireit, nx, jest, vitest, mocha, ava, tap, nyc, c8, babel, eslintConfig, eslintIgnore, prettier, stylelint, xo, standard,
+      "lint-staged", husky, "simple-git-hooks", "pre-commit"} | with_entries(select(.value != null and (.key != "scripts" or .value != {})))'
 }
 
 # gh pr merge：マージの関門。自動化の対象で、次をすべて満たすときだけ通す。1 つでも満たさない・確かめられないときは止める
@@ -1457,12 +1460,12 @@ pkg_scripts() { # pkg_scripts <owner/repo> <ref> <パス>
 #   4. CI: その SHA の GitHub Actions の実行が 1 つ以上あり、全部が完了・成功（skipped と neutral は可）。
 #      テスト（7）に数えるのは、いまの向き先になったあとの、この PR の実行（と push の実行）だけ
 #   5. 向き先より遅れていない（向き先の最新を含む）
-#   6. ユーザーが見るファイル（REVIEW_PATHS_RE、merge-gate.json の protect、テストと仕様の削除、package.json の scripts）を変えていない
+#   6. ユーザーが見るファイル（REVIEW_PATHS_RE、merge-gate.json の protect、テストと仕様の削除、package.json の scripts とテスト・点検の欄）を変えていない
 #   7. テスト: 向き先のブランチの .github/merge-gate.json に書かれた、単体・結合・形式検証・静的な点検・秘密の検査の
 #      ジョブが、全部成功している（skipped は不可）。仕様のファイルがあるのに、形式検証を「なし」にはできない
 #   8. AI レビュー: リポジトリの持ち主が書いた、その SHA のレビュー結果のコメントがあり、2 つのレビュー役の観点がそろい、重大な指摘が残っていない（review-gate.jq）
 merge_gate() {
-  local repo n sha pr base runs cmp files reason bad head_scripts base_scripts manifest jobs id tree specs review rcfg docs_only lines mbase hb events changed siblings counted
+  local repo n sha pr base runs cmp files reason bad head_checks base_checks manifest jobs id tree specs review rcfg docs_only lines mbase hb events changed siblings counted
   local re='^[[:blank:]]*gh[[:blank:]]+pr[[:blank:]]+merge[[:blank:]]+([0-9]+)[[:blank:]]+--(squash|merge)([[:blank:]]+--delete-branch)?[[:blank:]]+--match-head-commit[[:blank:]]+([0-9a-f]{40})[[:blank:]]*$'
 
   repo="$(target_repo pr "")"
@@ -1548,15 +1551,15 @@ merge_gate() {
     | .filename' <<<"$files" 2>/dev/null)" || deny "PR #$n の変更したファイルが読めないため止めた"
   [ -z "$bad" ] || deny "PR #$n はユーザーが見る PR（CI・安全設定・品質チェックの設定を変える、またはテストか仕様を消す）：$(printf '%s\n' "$bad" | paste -sd ' ' -)。マージはユーザーが行う"
 
-  # package.json の scripts。足したものは、scripts が空のときだけ通す
+  # package.json の scripts と、テスト・点検の欄。足したものは、どの欄もないときだけ通す
   local pkg st
   while IFS=$'\t' read -r st pkg; do
     [ -n "$pkg" ] || continue
-    [[ "$pkg" =~ ^[A-Za-z0-9._/@-]+$ ]] || deny "PR #$n の $pkg の scripts を確かめられないため止めた。マージはユーザーが行う"
-    head_scripts="$(pkg_scripts "$repo" "$sha" "$pkg")" || deny "PR #$n の $pkg を GitHub から読めないため止めた"
-    base_scripts='{}'
-    [ "$st" = added ] || base_scripts="$(pkg_scripts "$repo" "refs/heads/$base" "$pkg")" || deny "$base の $pkg を GitHub から読めないため止めた"
-    [ "$head_scripts" = "$base_scripts" ] || deny "PR #$n は $pkg の scripts を変えているので、ユーザーが見る PR。マージはユーザーが行う"
+    [[ "$pkg" =~ ^[A-Za-z0-9._/@-]+$ ]] || deny "PR #$n の $pkg の中身を確かめられないため止めた。マージはユーザーが行う"
+    head_checks="$(pkg_checks "$repo" "$sha" "$pkg")" || deny "PR #$n の $pkg を GitHub から読めないため止めた"
+    base_checks='{}'
+    [ "$st" = added ] || base_checks="$(pkg_checks "$repo" "refs/heads/$base" "$pkg")" || deny "$base の $pkg を GitHub から読めないため止めた"
+    [ "$head_checks" = "$base_checks" ] || deny "PR #$n は $pkg の scripts か、テスト・点検の設定の欄を変えているので、ユーザーが見る PR。マージはユーザーが行う"
   done < <(jq -rs '(add // [])[] | select(.filename | test("(^|/)package\\.json$")) | [.status, .filename] | @tsv' <<<"$files")
 
   # テスト: 段階ごとのジョブの結果

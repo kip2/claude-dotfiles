@@ -46,7 +46,7 @@ done
 
 # 手元の git の設定で、差分の見え方が変わらないようにする
 g() { git -C "$dir" -c core.quotepath=off -c diff.orderFile=/dev/null --literal-pathspecs "$@"; }
-DIFF=(diff --no-renames --no-ext-diff --no-textconv --no-color --ignore-submodules=none)
+DIFF=(diff --no-relative --no-renames --no-ext-diff --no-textconv --no-color --ignore-submodules=none)
 top="$(g rev-parse --show-toplevel 2>/dev/null)" || die "git のリポジトリではない: $dir"
 state="$(g rev-parse --path-format=absolute --git-common-dir)/claude-review"
 EMPTY="$(g hash-object -t tree /dev/null)" # 空のツリー
@@ -128,17 +128,48 @@ load_runs() {
 
 # 記録の数え方（jq の関数）
 #   blocked: 未対応の重大な指摘がある指紋。どの記録の指摘でも効く（見直して指摘が出なくても、消えない）。file のない指摘は、その実行のファイル全部にかかる
+#            直して閉じた指摘（resolve … fixed）も、直しがなくなれば入る。壊れた中身に戻したときに、見終わったことにしないため
+#              undo: 直したときに変わったファイル全部の、直す前の中身。$t（いまのツリー）で 1 つでもこれに戻っていれば、未対応に戻す
+#              keep: undo のうち、指摘されたファイルのもの。前の中身が何でも、これになる差分を止める
 #   seen   : 指紋ごとの、見終わった観点
+# 中身（state）は「モード blob」。「-」は、ないもの。key は、blob だけ（モードは見ない）か、モードだけを直したときの「モード blob」
 JQ_LIB='
+  def state: if startswith("000000 ") then "-" else . end;
+  def blob: if . == "-" then . else split(" ")[1] end;
+  def key($new): . as $old | if ($old | blob) != ($new | blob) then ($old | blob) else $old end; # $new に直したときの、直す前の中身の key
   def serious: .status == "open" and (.severity | IN("critical", "high"));
-  def blocked: [.[] | . as $r | .findings[] | select(serious) | (.file // "") as $p | $r.files[] | select($p == "" or .path == $p) | .fp] | map({key: ., value: true}) | from_entries;
-  def seen: blocked as $b | reduce (.[] | .lenses as $l | .files[] | {fp, l: $l}) as $x ({}; if $b[$x.fp] then . else .[$x.fp] += $x.l end) | map_values(unique);'
+  def undone($t): any((.undo // [])[]; . as $u | ($t[$u.path] // "-") | . == $u.key or blob == $u.key);
+  def blocked($t): ([.[].findings[].keep // [] | .[] | {key: "\(.key) \(.path)", value: true}] | from_entries) as $k
+    | [.[] | . as $r | (.findings[] | select(serious or undone($t)) | (.file // "") as $p | $r.files[] | select($p == "" or .path == $p) | .fp),
+        (.files[] | (.now | state) as $s | select($k["\($s) \(.path)"] or $k["\($s | blob) \(.path)"]) | .fp)]
+    | map({key: ., value: true}) | from_entries;
+  def seen($t): blocked($t) as $b | reduce (.[] | .lenses as $l | .files[] | {fp, l: $l}) as $x ({}; if $b[$x.fp] then . else .[$x.fp] += $x.l end) | map_values(unique);'
+
+lines_z() { tr '\0\n' '\n\001'; } # -z の出力を 1 行ずつにする。名前の中の改行は別の文字にして、ほかの行と取り違えないようにする
+
+changed_json() { # changed_json <ツリー> <ツリー> ： 変わったファイルのパスと、前と後の中身を出す（JSON）
+  g "${DIFF[@]}" --raw --no-abbrev -z "$1" "$2" | lines_z \
+    | jq -Rnc '[inputs] | [range(0; length; 2) as $i | (.[$i] | split(" ")) as $k | {path: .[$i + 1], old: "\($k[0][1:]) \($k[2])", new: "\($k[1]) \($k[3])"}]'
+}
+
+index_tree() { # いまのステージをツリーにして、その番号を出す
+  g write-tree 2>/dev/null || { echo "ステージの中身を読めない（衝突が残っていれば、先に解消して git add すること）" >&2; return 1; }
+}
+
+tree_json() { # tree_json [<コミット>] ：パスごとの「モード blob」を出す（JSON）。コミットを省くと、いまのステージ
+  local t="${1:-}"
+  # ls-files には、git add -N で名前だけ登録したもの（コミットには入らない）も出るので、ツリーにしてから読む
+  [ -n "$t" ] || t="$(index_tree)" || return 1
+  g ls-tree -r -z --full-tree "$t" | lines_z \
+    | jq -Rnc '[inputs | capture("^(?<m>[0-9]+) [a-z]+ (?<s>[0-9a-f]+)\t(?<p>.*)$") | {key: .p, value: "\(.m) \(.s)"}] | from_entries'
+}
 
 pending() { # pending <役> ： まだ見ていないファイル（ドキュメントを除く）を PENDING に入れる
   local r; load_files; load_runs
   if [ "$1" = code ]; then r="$CODE"; else r="$SEC"; fi
-  PENDING="$(jq -nc --slurpfile f <(printf '%s' "$FILES") --slurpfile r <(printf '%s' "$r") "$JQ_LIB"'
-    ($r[0] | seen) as $s | [$f[0][] | select(.docs | not) | select($s[.fp] | not)]')" || die "レビューの記録と比べられない"
+  tree_json "$B" >"$tmp2" || die "ファイルの一覧が読めない"
+  PENDING="$(jq -nc --slurpfile f <(printf '%s' "$FILES") --slurpfile r <(printf '%s' "$r") --slurpfile t "$tmp2" "$JQ_LIB"'
+    ($r[0] | seen($t[0])) as $s | [$f[0][] | select(.docs | not) | select($s[.fp] | not)]')" || die "レビューの記録と比べられない"
 }
 
 role() { case "${args[0]:-}" in code | security) BOT="${args[0]}" ;; *) die "役は code か security" ;; esac; }
@@ -153,6 +184,14 @@ case "$cmd" in
     role; range "$BOT"; pending "$BOT"
     [ "$PENDING" != '[]' ] || exit 0
     jq -r --arg b "$BOT" '"\(if $b == "code" then "コードレビュー役" else "セキュリティレビュー役" end)がまだ見ていない（または重大な指摘が残っている）ファイルが \(length) 件ある: \(map(.path) | .[0:5] | join("、"))"' <<<"$PENDING"
+    # 重大な指摘のせいで止まっているなら、どの指摘かを出す（見直すだけでは外れないため）
+    if [ "$BOT" = code ]; then printf '%s' "$CODE" >"$tmp1"; else printf '%s' "$SEC" >"$tmp1"; fi
+    jq -r --slurpfile f <(printf '%s' "$PENDING") --slurpfile t "$tmp2" "$JQ_LIB"'
+      [.[] | . as $r | .findings[] | (.file // "") as $p | select(
+          ((serious or undone($t[0])) and any($r.files[]; select($p == "" or .path == $p) | .fp | IN($f[0][].fp)))
+          or any((.keep // [])[]; . as $k | any($f[0][]; .path == $k.path and (.now | state | . == $k.key or blob == $k.key))))
+        | "\($r.id) の \(.id)（\(.title)。ブランチ: \($r.branch)）"]
+      | if length > 0 then "止めている重大な指摘: \(join("、"))。見直すだけでは外れない。直して resolve … fixed --by か、根拠を書いて resolve … rejected にすること" else empty end' "$tmp1"
     exit 1 ;;
 
   plan)
@@ -165,10 +204,12 @@ case "$cmd" in
     mapfile -t paths < <(jq -r '.[].path' <<<"$PENDING")
     git -C "$top" -c core.quotepath=off -c diff.orderFile=/dev/null --literal-pathspecs "${DIFF[@]}" --text "${ENDS[@]}" -- "${paths[@]}" >"$diff" || die "差分が作れない"
     [ "$(grep -ac '^diff --git ' "$diff" || true)" -eq "${#paths[@]}" ] || die "差分に出てこないファイルがある。レビューできないので止めた"
-    jq -n --arg id "$id" --arg bot "$BOT" --arg diff "$diff" --arg top "$top" --arg branch "$(g symbolic-ref --short -q HEAD || true)" \
+    # 見た時点のファイル全部（ツリー）。あとで resolve … fixed が、指摘のあとに何が変わったかを、これで調べる
+    if [ -n "$B" ]; then tree="$(g rev-parse "$B^{tree}")"; else tree="$(index_tree)" || exit 2; fi
+    jq -n --arg id "$id" --arg bot "$BOT" --arg diff "$diff" --arg top "$top" --arg tree "$tree" --arg branch "$(g symbolic-ref --short -q HEAD || true)" \
       --argjson now "$(date +%s)" --argjson full "$full" --slurpfile ff <(printf '%s' "$PENDING") --argjson c "$cfg" '
       $ff[0] as $f | ([$f[].lines] | add) as $n | ($full == 0 and $n <= $c.small_lines) as $small
-      | {id: $id, bot: $bot, recorded: false, started: $now, branch: $branch, lines: $n,
+      | {id: $id, bot: $bot, recorded: false, started: $now, branch: $branch, tree: $tree, lines: $n,
          lenses: $c[$bot][if $small then "small" else "full" end], files: $f, findings: [], diff: $diff,
          model: (if $small then $c.light_model else null end), root: $top}' >"$state/$BOT/$id.json"
     jq '{needed: true, id, lenses, model, lines, diff, root, files: [.files[].path]}' "$state/$BOT/$id.json" ;;
@@ -185,39 +226,57 @@ case "$cmd" in
         else
           ([$run.lenses[] | select($res.lenses[.] as $l | ($l | type) != "object" or $l.verdict != "done" or ($l.summary | filled | not))]) as $miss
           | ([$res.findings[] | select((type != "object") or (.id | filled | not) or (.title | filled | not)
-              or (.severity | IN("critical", "high", "medium", "low") | not) or (.status // "open") != "open"
+              or (.severity | IN("critical", "high", "medium", "low") | not) or (.status // "open") != "open" or (.file | type | IN("null", "string") | not)
               or ((.lens as $l | $run.lenses | index($l)) | not))]) as $bad
           | if ($miss | length) > 0 then {error: "終わっていない観点がある: \($miss | join("、"))"}
             elif ($bad | length) > 0 then {error: "形の正しくない指摘がある: \($bad[0] | tostring)"}
             elif ([$res.findings[].id] | length != (unique | length)) then {error: "指摘の id が重なっている"}
             else {ok: ($run + {recorded: true, summaries: ($res.lenses | map_values(.summary)),
               # 差分にないファイルへの指摘は、ファイルを決めない指摘として残す
-              findings: ($res.findings | map(. + {status: "open"} | (.file // "") as $p
+              # 受け取る欄を絞る（keep・undo など、道具が中で使う欄を混ぜられないように）
+              findings: ($res.findings | map(with_entries(select(.key | IN("id", "lens", "severity", "file", "title", "detail"))) + {status: "open"} | (.file // "") as $p
                 | if $p == "" or ([$run.files[].path] | index($p)) then . else del(.file) + {where: $p} end))})} end
         end' 2>/dev/null)" || { echo "記録しなかった: 結果の JSON が読めない: $in" >&2; exit 1; }
     if [ "$(jq 'has("error")' <<<"$out")" = true ]; then jq -r '"記録しなかった: " + .error' <<<"$out" >&2; exit 1; fi
     jq .ok <<<"$out" >"$F.tmp" && mv "$F.tmp" "$F"
-    jq -r '[.findings[] | select(.severity | IN("critical", "high"))] | if length == 0 then "記録した。重大な指摘はない" else "記録した。重大な指摘が \(length) 件ある。直して plan からやり直すか、誤りなら resolve で理由を残すこと" end' "$F" ;;
+    jq -r '[.findings[] | select(.severity | IN("critical", "high"))] | if length == 0 then "記録した。重大な指摘はない" else "記録した。重大な指摘が \(length) 件ある。直して plan からやり直し、resolve … fixed --by で閉じるか、誤りなら resolve … rejected で理由を残すこと" end' "$F" ;;
 
   resolve)
     [ "${#args[@]}" -eq 4 ] || die "使い方: resolve <実行の番号> <指摘の id> <rejected | accepted | fixed> <理由> [--by <番号>]"
-    byrun=null
-    if [ -n "$by" ]; then run_file "$by"; byrun="$(jq -c '{id, bot, recorded, started}' "$F")"; fi
-    run_file "${args[0]}"
-    out="$(jq --arg i "${args[1]}" --arg s "${args[2]}" --arg n "${args[3]}" --argjson by "$byrun" '
+    byrun=null; t1=""; t2=""
+    if [ -n "$by" ]; then run_file "$by"; byrun="$(jq -c '{id, bot, recorded, started, branch}' "$F")"; t2="$(jq -r '.tree // ""' "$F")"; fi
+    run_file "${args[0]}"; t1="$(jq -r '.tree // ""' "$F")"
+    # 直した証拠は、指摘のときのツリーと、直したあとを見た記録（--by）のツリーの差。いまのステージは見ない（閉じる前に戻してあっても気付くため）。
+    # ツリーを残す前の版の記録は、差が分からないので null（直しがなくなっても気付けない）
+    echo null >"$tmp1"
+    hot="$(jq --arg i "${args[1]}" 'any(.findings[]?; .id == $i and (.severity | IN("critical", "high")))' "$F")"
+    if [ "${args[2]}" = fixed ] && [ "$hot" = true ] && [ -n "$t1" ] && [ -n "$t2" ]; then
+      changed_json "$t1" "$t2" >"$tmp1" 2>/dev/null || die "指摘のときの中身が残っていない（古い記録）。fixed にできないので、ユーザーに任せること"
+    fi
+    out="$(jq --arg i "${args[1]}" --arg s "${args[2]}" --arg n "${args[3]}" --argjson by "$byrun" --arg branch "$(g symbolic-ref --short -q HEAD || true)" \
+      --slurpfile changed "$tmp1" "$JQ_LIB"'
       . as $r | [.findings[] | select(.id == $i)] as $hit
+      | [$changed[0] // [] | .[] | (.new | state) as $new | {path, key: (.old | state | key($new))}] as $undo
+      | ($hit[0].file // "") as $p | [$r.files[] | select($p == "" or .path == $p) | .path] as $its
+      | [$undo[] | select(.path | IN($its[]))] as $keep
       | if ($s | IN("rejected", "accepted", "fixed") | not) then {error: "status は rejected・accepted・fixed のどれか"}
       elif ($n | test("[^[:space:]]") | not) then {error: "理由が空"}
       elif ($hit | length) == 0 then {error: "その id の指摘がない"}
       elif $s == "accepted" and ($hit[0].severity | IN("critical", "high")) then {error: "重大な指摘は accepted にできない。直すか、誤りなら rejected、判断できなければユーザーに任せること"}
       elif $s == "fixed" and ($by == null or $by.recorded != true or $by.bot != $r.bot or $by.id == $r.id or $by.started < $r.started)
         then {error: "fixed には、直したあとの差分を同じ役が見た記録の番号（--by）が要る"}
-      else {ok: ($r | .findings |= map(if .id == $i then . + {status: $s, note: $n} + (if $s == "fixed" then {by: $by.id} else {} end) else . end))} end' "$F")" || die "記録が読めない"
+      elif $s == "fixed" and ($hit[0].severity | IN("critical", "high")) and $changed[0] == []
+        then {error: "指摘のあとに変わったファイルがない。直したあとを見た記録の番号を --by に付けること。直していないなら、誤りの根拠を書いて rejected にするか、ユーザーに任せること"}
+      else {ok: ($r | .findings |= map(if .id == $i then . + {status: $s, note: $n, closed_on: (if $s == "fixed" then $by.branch else $branch end)}
+          + (if .severity | IN("critical", "high") then {keep: $keep, undo: $undo} else {} end) + (if $s == "fixed" then {by: $by.id} else {} end) else . end))} end' "$F")" || die "記録が読めない"
     if [ "$(jq 'has("error")' <<<"$out")" = true ]; then jq -r .error <<<"$out" >&2; exit 1; fi
     jq .ok <<<"$out" >"$F.tmp" && mv "$F.tmp" "$F"
-    echo "指摘 ${args[1]} を ${args[2]} にした" ;;
+    echo "指摘 ${args[1]} を ${args[2]} にした"
+    jq -r --arg i "${args[1]}" '.findings[] | select(.id == $i) | .undo // [] | select(length > 0)
+      | "直した証拠: \(map(.path) | .[0:5] | join("、"))\(if length > 5 then " など \(length) 件" else "" end)。1 つでも直す前の中身に戻すと、未対応に戻る。直しと関係のないファイルを戻して止まったら、そのあとを見た記録で閉じ直すこと"' "$F" ;;
 
   comment)
+    g symbolic-ref -q HEAD >/dev/null || die "ブランチの上にいない。同じブランチの指摘を拾えないので、PR のブランチに移ってから流すこと"
     head="$(g rev-parse HEAD)"; mode=pr; rev="$head"; range code; load_files; load_runs
     pr="$FILES"; mbase="$A"
     # コードレビュー役は、コミットごとに見た記録も使う。取り込みのコミットの中で変えたファイルは、PR 全体（--pr）で見たものだけを数える
@@ -232,16 +291,16 @@ case "$cmd" in
         commits="$(jq -nc --slurpfile a <(printf '%s' "$commits") --slurpfile b <(printf '%s' "$FILES") '$a[0] + $b[0]')"
       fi
     done
-    g ls-tree -r "$head" >"$tmp2"
-    out="$(jq -n --arg head "$head" --arg base "$mbase" --arg branch "$(g symbolic-ref --short -q HEAD || true)" --argjson c "$cfg" \
+    tree_json "$head" >"$tmp2" || die "ファイルの一覧が読めない"
+    out="$(jq -n --arg head "$head" --arg base "$mbase" --arg branch "$(g symbolic-ref --short -q HEAD)" --arg empty "$(g hash-object -t blob /dev/null)" --argjson c "$cfg" \
       --slurpfile prf <(printf '%s' "$pr") --slurpfile cf <(printf '%s' "$commits") --argjson merged "$merged" \
       --slurpfile codef <(printf '%s' "$CODE") --slurpfile secf <(printf '%s' "$SEC") \
-      --slurpfile treef <(jq -Rnc '[inputs | capture("^(?<m>[0-9]+) [a-z]+ (?<s>[0-9a-f]+)\t(?<p>.*)$") | {key: .p, value: "\(.m) \(.s)"}] | from_entries' <"$tmp2") "$JQ_LIB"'
+      --slurpfile treef "$tmp2" "$JQ_LIB"'
       $prf[0] as $pr | $cf[0] as $commits | $codef[0] as $code | $secf[0] as $sec | $treef[0] as $tree
       | [$pr[] | select(.docs | not)] as $src
       | ([$src[].lines] | add // 0) as $n
       | (if $n <= $c.small_lines then "small" else "full" end) as $size
-      | ($code | seen) as $cs | ($sec | seen) as $ss
+      | ($code | seen($tree)) as $cs | ($sec | seen($tree)) as $ss
       | ($commits | group_by(.path) | map({key: .[0].path, value: map(.fp)}) | from_entries) as $by_path
       # あるファイルを、ある観点で見終わっているか
       | def ok_code($f; $l): (($cs[$f.fp] // []) | index($l)) != null
@@ -251,25 +310,47 @@ case "$cmd" in
           | select((if $b == "code" then ok_code($f; $l) else ok_sec($f; $l) end) | not) | {b: $b, l: $l, p: .path}] as $lack
       | if ($lack | length) > 0 then
           {error: ("まだ見ていない分がある: " + ($lack | group_by(.b) | map("\(.[0].b) の \(map(.l) | unique | join("・"))（\(map(.p) | unique | .[0:5] | join("、"))）") | join(" / "))
-            + "。plan <役> --pr --full で、PR 全体を見ること")}
+            + "。plan <役> --pr --full で、PR 全体を見ること。それでも出るなら、check <役> --pr で、止めている重大な指摘を調べること")}
         else
           ([$pr[].fp] + [$commits[].fp] | map({key: ., value: true}) | from_entries) as $fps
           | ([$pr[].path] | map({key: ., value: true}) | from_entries) as $paths
+          # 消したファイルと空のファイルは、中身が同じでも、同じものとはみなさない
+          | ([$pr[].now | select(startswith("000000 ") | not) | split(" ")[1] | select(. != $empty) | {key: ., value: true}] | from_entries) as $blobs
           | def bot($b): if ($src | length) == 0 then {status: "skipped", reason: "ドキュメントだけの変更"} else {status: "pass", lenses: $c[$b][$size]} end;
           {ok: {version: 2, head: $head, base: $base, bots: {code: bot("code"), security: bot("security")},
             findings: [($code + $sec)[] | . as $r
+              | (.branch == $branch) as $mine
               # この PR の差分を見た記録か、同じブランチで、この PR のファイルを見た記録
-              | select(any(.files[]; $fps[.fp]) or ($branch != "" and .branch == $branch and any(.files[]; $paths[.path])))
+              | (any(.files[]; $fps[.fp]) or ($mine and any(.files[]; $paths[.path]))) as $near
               | .findings[] | (.file // "") as $p
+              | (.severity | IN("critical", "high")) as $hot
+              # 閉じたあとに直しがなくなったものは、未対応に戻す。直しをまだ取り込んでいないだけのブランチまで止めないように、
+              # 指摘の出たブランチ・直したブランチ・指摘されたファイルの中身が指摘のときと同じブランチに限る
+              | if .status == "fixed" and undone($tree) and ($mine or .closed_on == $branch or any($r.files[]; $fps[.fp])
+                  or any($r.files[] | select($p == "" or .path == $p); (.now | state | blob) == ($tree[.path] // "-" | blob)))
+                then . + {status: "open", note: "閉じたあとに、直しがなくなった"} else . end
+              # 重大な指摘は、もっと広く拾う: 同じブランチのもの、このブランチで閉じたもの。
+              # 未対応なら、ほかのブランチのものでも、同じファイルか、同じ中身（名前だけを変えたもの）なら拾う。
+              # どのブランチで出たか分からないもの（rebase の途中など）は、いつも拾う
+              | select($near or ($hot and ($mine or .closed_on == $branch
+                  or (.status == "open" and $r.branch == "") or (.status == "open" and any($r.files[] | select($p == "" or .path == $p); $paths[.path] or $blobs[.now | split(" ")[1]])))))
               | ([$r.files[] | select(.path == $p) | .now] | .[0]) as $then
               | ($tree[$p] // ("000000 " + ("0" * ($head | length)))) as $now
               | . + {bot: $r.bot, id: "\($r.id)/\(.id)"}
-              | if .status == "open" and $p != "" and $now != $then then . + {status: "fixed", note: "指摘のあとに直し、もう一度レビューした"}
+              # 重大な指摘は、ファイルが変わっても消えても、自動では閉じない（閉じるのは resolve だけ）
+              | if $hot then .
+                elif .status == "open" and $p != "" and $now != $then then . + {status: "fixed", note: "指摘のあとに直し、もう一度レビューした"}
                 elif .status == "open" and $p != "" and ($paths[$p] | not) then empty # もう PR の差分にないファイル
                 else . end
-              | {id, bot, lens, severity, title, status, note: (.note // "")}]}} end')" || die "結果をまとめられない"
+              # 未対応の指摘と、ほかのブランチで出て、このブランチで直したか誤りと示したのでもない指摘は、
+              # 題名とブランチの名前（from）を、下で手元にだけ出す
+              | {id, bot, lens, severity, title, status, note: (.note // ""), closed_on}
+                + (if .status != "open" and ($mine or (.closed_on == $branch and (.status | IN("fixed", "rejected")))) then {} else {from: $r.branch} end)]}} end')" || die "結果をまとめられない"
     if [ "$(jq 'has("error")' <<<"$out")" = true ]; then jq -r .error <<<"$out" >&2; exit 1; fi
-    json="$(jq .ok <<<"$out")"
+    # 結果は PR に書かれ、公開のリポジトリでは誰でも読める。未対応の指摘とほかのブランチの指摘は、題名を載せない
+    jq -r '[.ok.findings[] | select(has("from")) | "  \(.id)（\(.severity)・\(.status)）\(.title)。ブランチ: \(if .from == "" then "なし" else .from end)\(if .note != "" then "。理由: \(.note)" else "" end)"]
+      | if length > 0 then "未対応か、ほかのブランチで出た指摘がある（題名は PR に載せない）。未対応（open）のものは、中身を確かめてから resolve で閉じること:", .[] else empty end' <<<"$out" >&2
+    json="$(jq '.ok | .findings |= map(del(.closed_on) | if has("from") then del(.from) + {title: (if .status == "open" then "未対応の指摘" else "ほかのブランチで出た指摘" end), note: (if .status == "open" then "" else "手元の記録にある" end)} else . end)' <<<"$out")"
     printf '<!-- ai-review-gate -->\n## AI レビューの結果\n\n'
     jq -r 'def line: if .status == "skipped" then "動かしていない（\(.reason)）" else .lenses | join("・") end;
       "- コードレビュー役: \(.bots.code | line)", "- セキュリティレビュー役: \(.bots.security | line)",

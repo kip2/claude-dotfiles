@@ -15,8 +15,8 @@ description: 自分のリポジトリの PR を、マージの関門（テスト
 
 ユーザーがマージするもの（関門を通っても、フックが止める）：
 
-- `.github/`・`.claude/`・`.githooks/`・`CLAUDE.md`、品質チェックの設定、`merge-gate.json` の `protect` に書いた場所を変える PR
-- テストか形式検証の仕様を消す PR、`package.json` の `scripts` を変える PR
+- `.github/`・`.claude/`・`.githooks/`・`CLAUDE.md`、テストと品質チェックの設定（`conftest.py`・`pyproject.toml`・`jest.config.*` など）、`merge-gate.json` の `protect` に書いた場所を変える PR
+- テストか形式検証の仕様を消す PR、`package.json` の `scripts` か、テストと点検の欄（`jest`・`eslintConfig` など）を変える PR
 - リリース（既定のブランチが develop のリポジトリの main 向け）、`hold` のラベルが付いた PR
 
 これに当たる PR も、レビューの結果まで書いてから、ユーザーにマージを頼む。
@@ -26,7 +26,7 @@ description: 自分のリポジトリの PR を、マージの関門（テスト
 1. **手元でテストする**: `bash .github/ci/run.sh all`（ひな形の CI の場合）か、そのプロジェクトのテストを全部流す。TLA+ などの仕様があれば、それも流す。
 2. **push して PR を作る**: `git push -u origin <ブランチ>` のあと、`gh pr create --base <向き先> --title '…' --body-file <ファイル>`。1 つずつ単独のコマンドで流す（つなぐと、確認が出ることがある）。
 3. **レビューの結果をまとめる**: commit と push の前に、2 つのレビュー役が見ている（review-bots スキル）。`bash ~/.claude/hooks/review-bots.sh comment > /tmp/<名前>.md` で、関門が読む形にする。足りない分があれば、何を見ればよいかが出る。
-4. **直す**: 指摘を直したら、commit して push する。変えたファイルだけが、もう一度レビューされる。
+4. **直す**: 指摘を直したら、commit して push する。変えたファイルだけが、もう一度レビューされる。`critical`・`high` の指摘は、見直したあとに `resolve … fixed --by` で閉じる（review-bots スキルの手順 6）。
 5. **結果を PR に書く**: `gh pr comment <番号> --body-file /tmp/<名前>.md`。push し直したら、結果も作り直して書く。フックは、先頭のコミットと違う結果を認めない。
 6. **CI を待つ**: `gh pr checks <番号> --watch`。落ちたら直して 4 へ戻る。PR の向き先・題名・本文を変えると CI が流れ直すので、もう一度待つ。向き先を変えたのに流れ直さないリポジトリでは、コミットを足して push する（フックは、向き先を変える前の CI を数えない）。
 7. **マージする**: 単独のコマンドで流す。`--squash` の代わりに `--merge` でもよい。

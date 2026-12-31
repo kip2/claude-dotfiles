@@ -73,6 +73,7 @@ first="$id"
 echo 'b2' >"$r/src/b.sh"; g add -A
 plan code
 is "直したファイルだけを見直す" "src/b.sh" "$(jq -r '.files | join(",")' "$work/plan.json")"
+fixrun="$id"
 result; rb record "$id" "$work/res.json" >/dev/null
 expect "見終わったら通す" ok "" rb check code
 g commit -q -m one
@@ -98,6 +99,9 @@ plan security
 is "敵対的な観点と個人情報を必ず見る" "attack,privacy" "$(jq -r '.lenses | join(",")' "$work/plan.json")"
 result; rb record "$id" "$work/res.json" >/dev/null
 expect "見終わったら push を通す" ok "" rb check security
+rb comment >"$work/comment.md"
+is "直して見直しただけでは、重大な指摘は閉じない" "指摘「$first/ADV-1」（high）が未対応" "$(gate false 10)"
+rb resolve "$first" ADV-1 fixed "b.sh を直した" --by "$fixrun" >/dev/null
 rb comment >"$work/comment.md"
 is "未対応の小さい指摘があれば、関門は止める" "指摘「$first/COR-1」（low）が未対応" "$(gate false 10)"
 rb resolve "$first" COR-1 accepted "動きに影響しない" >/dev/null
@@ -161,6 +165,261 @@ fresh feature/del
 rm "$r/src/a.sh"; g add -A; plan code; result '[{"id":"D","lens":"correctness","severity":"medium","file":"src/a.sh","title":"消してよいか"}]'; rb record "$id" "$work/res.json" >/dev/null
 g commit -q -m del; seen security; rb comment >"$work/comment.md"
 is "消したファイルの指摘も、勝手に fixed にしない" 1 "$(gate false 10 | grep -c '/D」（medium）が未対応')"
+
+echo "--- 重大な指摘は、自動で閉じない ---"
+status_of() { sed -n '/^```json$/,/^```$/p' "$work/comment.md" | sed '1d;$d' | jq -r --arg i "/$1" "[.findings[] | select(.id | endswith(\$i)) | ${2:-.status}] | join(\",\")"; }
+found() { # found <ブランチ> <ファイル> <重大さ> <id> [中身] ： 新しいブランチで、指摘を 1 件記録してコミットする。番号は r1
+  fresh "$1"; { echo "${5:-$4}"; lines 5 "$4"; } >"$r/$2"; g add -A; plan code; r1="$id"
+  result "[{\"id\":\"$4\",\"lens\":\"correctness\",\"severity\":\"$3\",\"file\":\"$2\",\"title\":\"題名-$4\"}]"; rb record "$id" "$work/res.json" >/dev/null
+}
+finish() { g add -A; seen code; r2="$id"; g commit -q -m "$1"; seen security; rb comment >"$work/comment.md"; }
+for sev in critical high; do
+  found "feature/k-$sev" "k-$sev.sh" "$sev" "K$sev"; echo '# note' >>"$r/k-$sev.sh"; finish k
+  is "$sev: コメントを 1 行足して見直しても、閉じない" "指摘「$r1/K$sev」（$sev）が未対応" "$(gate false 10)"
+  rb resolve "$r1" "K$sev" fixed "k を直した" --by "$r2" >/dev/null; rb comment >"$work/comment.md"
+  is "$sev: 直した記録を示して閉じれば、通る" " fixed" "$(gate false 10) $(status_of "K$sev")"
+done
+found feature/k-own own.sh high OW; echo "# note" >>"$r/own.sh"; finish own
+is "同じブランチの未対応の指摘の題名は、手元（標準エラー）にだけ出る" "1 0" "$(rb comment 2>&1 >/dev/null | grep -c '題名-OW') $(grep -c '題名-OW' "$work/comment.md")"
+rb resolve "$r1" OW fixed "own.sh を直した" --by "$r2" >/dev/null; rb comment >"$work/comment.md"
+is "同じブランチで閉じた指摘は、題名を PR に載せる" "題名-OW" "$(status_of OW .title)"
+for sev in medium low; do
+  found "feature/k-$sev" "k-$sev.sh" "$sev" "K$sev"; echo '# note' >>"$r/k-$sev.sh"; finish k
+  is "$sev: 今までどおり、直して見直せば閉じる" " fixed" "$(gate false 10) $(status_of "K$sev")"
+done
+found feature/mv1 mv-old.sh high MV; g add -A; g mv mv-old.sh mv-new.sh; echo '# note' >>"$r/mv-new.sh"; finish mv
+is "同じブランチで名前を変えて中身も変えても、残る" "指摘「$r1/MV」（high）が未対応" "$(gate false 10)"
+rb resolve "$r1" MV fixed "mv-new.sh で直した" --by "$r2" >/dev/null; rb comment >"$work/comment.md"
+is "名前を変えたあとの指摘も、閉じれば通り、結果に残る" " fixed" "$(gate false 10) $(status_of MV)"
+found feature/br1 br.sh critical BR; g reset -q; mv "$r/br.sh" "$work/br.sh"
+fresh feature/br2; mv "$work/br.sh" "$r/br.sh"; echo '# note' >>"$r/br.sh"; finish br
+is "別のブランチへ移って 1 行足しても、同じファイルの指摘は残る" "指摘「$r1/BR」（critical）が未対応" "$(gate false 10)"
+is "拾った指摘の題名とブランチの名前は、手元（標準エラー）にだけ出る" "1 1" "$(rb comment 2>&1 >/dev/null | grep -c '題名-BR。ブランチ: feature/br1') $(grep -c '題名-BR\|feature/br1' "$work/comment.md" | sed 's/^0$/1/;t;s/.*/0/')"
+is "PR に書く題名は、決まった文になる" "未対応の指摘" "$(status_of BR .title)"
+rb resolve "$r1" BR fixed "br.sh を直した" --by "$r2" >/dev/null; rb comment >"$work/comment.md"
+is "別のブランチの指摘も、閉じれば通り、閉じたブランチの結果に残る" " fixed" "$(gate false 10) $(status_of BR)"
+found feature/sm1 sm-old.sh high SM; g reset -q; mv "$r/sm-old.sh" "$work/sm.sh"
+fresh feature/sm2; mv "$work/sm.sh" "$r/sm-new.sh"; finish sm
+is "別のブランチで名前だけを変えても、同じ中身の指摘は残る" "指摘「$r1/SM」（high）が未対応" "$(gate false 10)"
+fresh feature/nofile; : >"$r/empty1.sh"; echo 1 >"$r/nf.sh"; g add -A; plan code; r1n="$id" # 空のファイルを含む差分で、ファイルを決めない指摘を出す
+result '[{"id":"NF","lens":"correctness","severity":"high","file":"README.md","title":"差分にないファイル"}]'; rb record "$id" "$work/res.json" >/dev/null
+g reset -q; mv "$r/nf.sh" "$r/empty1.sh" "$work/"
+fresh feature/unrelated; echo unrelated >"$r/unrelated.sh"; : >"$r/empty2.sh"; finish u
+is "関係のないブランチには、未対応の重大な指摘があっても出ない（空のファイルどうしも同じとみなさない）" " 0" "$(gate false 10) $(sed -n '/^```json$/,/^```$/p' "$work/comment.md" | sed '1d;$d' | jq '.findings | length')"
+rb resolve "$r1" SM rejected "誤り。根拠" >/dev/null
+fresh feature/nofile2; echo 2 >"$r/nf.sh"; finish nf
+is "ファイルを決めない重大な指摘も、別のブランチの同じファイルで拾う" "指摘「$r1n/NF」（high）が未対応" "$(gate false 10)"
+rb resolve "$r1n" NF rejected "誤り。根拠" >/dev/null
+
+g switch -q --detach
+expect "ブランチの上にいなければ、結果を作らない" ng "ブランチの上にいない" rb comment
+echo 1 >"$r/det.sh"; g add -A; plan code; r1="$id"
+result '[{"id":"DT","lens":"correctness","severity":"high","file":"det.sh","title":"t"}]'; rb record "$id" "$work/res.json" >/dev/null
+g reset -q; mv "$r/det.sh" "$work/"
+fresh feature/det; echo 9 >"$r/det-new.sh"; finish det
+is "ブランチのないときに出た重大な指摘は、どのブランチでも拾う" "指摘「$r1/DT」（high）が未対応" "$(gate false 10)"
+rb resolve "$r1" DT rejected "誤り。根拠" >/dev/null
+
+# 直して閉じたあとに、直す前の壊れた中身へ戻す
+found feature/back back.sh high BK; cp "$r/back.sh" "$work/back.sh"
+echo fixed >"$r/back.sh"; g add -A; seen code; rb resolve "$r1" BK fixed "直した" --by "$id" >/dev/null
+expect "直したあとは、commit を通す" ok "" rb check code
+cp "$work/back.sh" "$r/back.sh"; g add -A
+expect "閉じたあとに、直す前の中身へ戻すと止まる" ng "back.sh" rb check code
+seen code
+expect "見直して指摘が出なくても、まだ止まる" ng "back.sh" rb check code
+rb resolve "$r1" BK rejected "誤りだった。根拠" >/dev/null
+expect "誤りだと示せば通る" ok "" rb check code
+found feature/back2 back2.sh high BC; cp "$r/back2.sh" "$work/back2.sh"
+echo fixed >"$r/back2.sh"; g add -A; seen code; fixrun="$id"; g commit -q -m fixed
+cp "$work/back2.sh" "$r/back2.sh"; g add -A # 先に壊れた中身へ戻してから閉じる
+expect "閉じるときに、直す前の中身に戻っていても、止めたままにする" ok "back2.sh" rb resolve "$r1" BC fixed "直した" --by "$fixrun"
+seen code
+expect "直しをコミットしたあとに戻し、見直して指摘が出なくても、止まる" ng "back2.sh" rb check code
+g commit -q -m back; seen security
+expect "コミットごとに見終わっていても、PR の結果を作らない" ng "code の" rb comment
+found feature/back3 back3.sh high BD; cp "$r/back3.sh" "$work/back3.sh"
+echo fixed >"$r/back3.sh"; g add -A; seen code; echo y >"$r/back3-other.sh"; g add -A; seen code # この記録には back3.sh が入らない
+cp "$work/back3.sh" "$r/back3.sh"; g add -A
+expect "そのファイルを含まない記録でも閉じられる" ok "直した証拠: back3-other.sh、back3.sh" rb resolve "$r1" BD fixed "直した" --by "$id"
+expect "そのファイルを含まない記録で閉じても、直す前の中身では止まる" ng "back3.sh" rb check code
+chmod +x "$r/back3.sh"; g add -A; seen code
+expect "実行の権限だけを変えて戻しても止まる" ng "back3.sh" rb check code
+found feature/else1 else1.sh high EL; echo e >"$r/else2.sh"; g add -A; seen code; r2="$id"; g commit -q -m else
+g switch -q -C feature/elsewhere refs/remotes/origin/develop
+expect "どのブランチで閉じても、直した証拠は記録どうしの差で決まる" ok "直した証拠: else2.sh。" rb resolve "$r1" EL fixed "else2.sh で直した" --by "$r2"
+g switch -q feature/else1
+expect "ほかのブランチで閉じても、直したブランチでは通る" ok "" rb check code --commit HEAD
+mv "$r/else2.sh" "$work/else2.sh"; g add -A # ほかのファイルの直しを外す
+g commit -q -m undo; expect "ほかのファイルの直しをコミットで外すと、未対応に戻る" ng "else1.sh" rb check code --pr
+cp "$work/else2.sh" "$r/else2.sh"; g add -A
+expect "直しをステージにだけ戻しても、コミットの中身で決める" ng "else1.sh" rb check code --pr
+g reset -q; mv "$r/else2.sh" "$work/else2.sh"
+fresh feature/elsewhere; echo ew >"$r/elsewhere.sh"; finish ew
+is "resolve を流しただけのブランチの PR は止めない" " " "$(gate false 10) $(status_of EL)"
+# 別のブランチに、違う前の中身から、同じ壊れた中身を直しなしで入れる
+# 改行入りの名前のファイルで、直しのファイルがまだあるように見せる
+fresh feature/nl0; blob="$(echo nlfix | g hash-object -w --stdin)"; echo base >"$r/$(printf 'zz\n100644 blob %s\tnl-fix.sh' "$blob")"; g add -A; g commit -q -m nl0
+g update-ref refs/keep/dev refs/remotes/origin/develop; g update-ref refs/remotes/origin/develop HEAD
+found feature/nl1 nl.sh high NL; echo nlfix >"$r/nl-fix.sh"; g add -A; seen code; rb resolve "$r1" NL fixed "nl-fix.sh で直した" --by "$id" >/dev/null
+expect "改行入りの名前のファイルがあっても、閉じれば通る" ok "" rb check code
+mv "$r/nl-fix.sh" "$work/nl-fix.sh"; g add -A
+expect "改行入りの名前で、直しが残っているように見せても止まる" ng "nl.sh" rb check code
+g update-ref refs/remotes/origin/develop refs/keep/dev
+# まとめて見た記録のうち、片方のファイルだけを別のブランチに入れる
+fresh feature/mix1; echo m1 >"$r/mix-a.sh"; echo m2 >"$r/mix-b.sh"; echo m3 >"$r/mix-c.sh"; g add -A; plan code; r1="$id"
+result '[{"id":"MX","lens":"correctness","severity":"medium","file":"mix-b.sh","title":"題名-MX"},{"id":"MY","lens":"correctness","severity":"low","file":"mix-c.sh","title":"題名-MY"}]'; rb record "$id" "$work/res.json" >/dev/null
+rb resolve "$r1" MY accepted "理由-MY" >/dev/null; g reset -q; mv "$r"/mix-*.sh "$work/"
+fresh feature/mix2; cp "$work/mix-a.sh" "$r/"; finish mix
+is "ほかのブランチの medium・low も、題名と理由を PR に載せない" "0 2" "$(grep -c '題名-M\|理由-M' "$work/comment.md") $(grep -c 'ほかのブランチで出た指摘' "$work/comment.md")"
+is "伏せた指摘の題名と理由は、手元（標準エラー）で確かめられる" 1 "$(rb comment 2>&1 >/dev/null | grep -c '題名-MY.*理由-MY')"
+is "題名を伏せても、閉じた指摘なら関門を通る" "" "$(gate false 10)"
+fresh feature/sb1; echo v1 >"$r/src/a.sh"; g add -A; seen code; g commit -q -m v1; echo bad-sb >"$r/src/a.sh"; g add -A; plan code; r1="$id"
+result '[{"id":"SB","lens":"correctness","severity":"high","file":"src/a.sh","title":"t"}]'; rb record "$id" "$work/res.json" >/dev/null
+echo sbfix >"$r/sb-fix.sh"; g add -A; seen code; rb resolve "$r1" SB fixed "sb-fix.sh で直した" --by "$id" >/dev/null; g commit -q -m sb
+fresh feature/sb2; echo bad-sb >"$r/src/a.sh"; finish sb2
+is "同じ壊れた中身を、直しなしで別のブランチに入れると、未対応に戻る" "指摘「$r1/SB」（high）が未対応" "$(gate false 10)"
+found feature/undo un1.sh high UN; echo u >"$r/un2.sh"; g add -A; seen code; rb resolve "$r1" UN fixed "un2.sh で直した" --by "$id" >/dev/null
+expect "ほかのファイルで直して閉じれば通る" ok "" rb check code
+mv "$r/un2.sh" "$work/un2.sh"; g add -A
+expect "ほかのファイルの直しを外すと、また止まる" ng "un1.sh" rb check code
+expect "下のフォルダから流しても、直しがなくなったと分かる" ng "un1.sh" bash "$repo/hooks/review-bots.sh" check code -C "$r/src"
+g config diff.relative true
+expect "diff.relative の設定があっても、直した証拠は全部のファイルから探す" ok "直した証拠: un2.sh。" bash "$repo/hooks/review-bots.sh" resolve "$r1" UN fixed "un2.sh で直した" --by "$id" -C "$r/src"
+expect "diff.relative の設定があっても、下のフォルダの外を見る" ng "un1.sh" bash "$repo/hooks/review-bots.sh" check code -C "$r/src"
+g config --unset diff.relative
+cp "$work/un2.sh" "$r/un2.sh"; g add -N un2.sh
+expect "名前だけ登録した（git add -N）ファイルは、直しに数えない" ng "un1.sh" rb check code
+g add -A
+expect "下のフォルダから流しても、直しがあれば通る" ok "" bash "$repo/hooks/review-bots.sh" check code -C "$r/src"
+mv "$r/un2.sh" "$work/un2.sh"; g add -A
+echo '# note' >>"$r/un1.sh"; finish undo
+is "直しを外して、指摘のファイルを 1 行変えても、PR の結果では未対応に戻る" "指摘「$r1/UN」（high）が未対応" "$(gate false 10)"
+found feature/both bo1.sh high BO; echo o >"$r/bo2.sh"; lines 3 b >"$r/src/a.sh"; echo '# note' >>"$r/bo1.sh"; finish both
+rb resolve "$r1" BO fixed "3 つのファイルで直した" --by "$r2" >/dev/null; rb comment >"$work/comment.md"
+is "いくつかのファイルで直して閉じれば通る" " fixed" "$(gate false 10) $(status_of BO)"
+lines 3 a >"$r/src/a.sh"; finish both2
+is "直しのうち、書き換えた 1 つだけを戻しても、未対応に戻る" "指摘「$r1/BO」（high）が未対応" "$(gate false 10)"
+found feature/retry rt1.sh high RT; cp "$r/rt1.sh" "$work/rt1.sh"; echo try >"$r/rt1.sh"; g add -A; seen code
+cp "$work/rt1.sh" "$r/rt1.sh"; echo real >"$r/rt2.sh"; g add -A; seen code; rb resolve "$r1" RT fixed "rt2.sh で直した" --by "$id" >/dev/null
+expect "試した直しをやめて、ほかのファイルで直しても、閉じれば通る" ok "" rb check code
+fresh feature/fake; echo x >"$r/fk1.sh"; g add -A; seen code; g commit -q -m fk1; echo bad-fk >"$r/fk2.sh"; g add -A; plan code; r1="$id"
+result '[{"id":"FK","lens":"correctness","severity":"high","file":"fk2.sh","title":"t"}]'; rb record "$id" "$work/res.json" >/dev/null
+plan code --commit HEAD --full; result; rb record "$id" "$work/res.json" >/dev/null
+expect "そのファイルのないツリーを見た記録なら、そのファイルが変わったとみなす" ok "直した証拠: fk2.sh。" rb resolve "$r1" FK fixed "直した" --by "$id"
+expect "直していないのに、ほかのファイルを見た記録で閉じても止まる" ng "fk2.sh" rb check code
+found feature/medfix mf1.sh medium MF; echo m >"$r/mf2.sh"; g add -A; seen code
+expect "medium は、ほかのファイルで直した記録で閉じられる" ok "fixed にした" rb resolve "$r1" MF fixed "mf2.sh で直した" --by "$id"
+found feature/medfix2 mg.sh medium MG; plan code --full; result; rb record "$id" "$work/res.json" >/dev/null
+expect "medium は、変わったファイルがなくても閉じられる（今までどおり）" ok "fixed にした" rb resolve "$r1" MG fixed "直した" --by "$id"
+found feature/oldrec or.sh high OR; f="$r/.git/claude-review/code/$r1.json"; jq 'del(.tree)' "$f" >"$work/or.json" && cp "$work/or.json" "$f"
+echo fixed >"$r/or.sh"; g add -A; seen code
+expect "前の版の記録（ツリーがない）も閉じられる" ok "fixed にした" rb resolve "$r1" OR fixed "直した" --by "$id"
+expect "前の版の記録も、閉じれば commit を通す" ok "" rb check code
+found feature/gone1 gn.sh high GN; f="$r/.git/claude-review/code/$r1.json"; jq '.tree = "1111111111111111111111111111111111111111"' "$f" >"$work/gn.json" && cp "$work/gn.json" "$f"
+echo fixed >"$r/gn.sh"; g add -A; seen code
+expect "指摘のときのツリーが消えていれば、fixed にしない" ng "中身が残っていない" rb resolve "$r1" GN fixed "直した" --by "$id"
+is "閉じられなかった指摘は、未対応のまま" open "$(jq -r '.findings[0].status' "$f")"
+rb resolve "$r1" GN rejected "誤り。根拠" >/dev/null
+found feature/again ag1.sh high AG; echo tmp >"$r/ag2.sh"; echo fixed >"$r/ag1.sh"; g add -A; seen code; rb resolve "$r1" AG fixed "直した" --by "$id" >/dev/null; g commit -q -m again
+mv "$r/ag2.sh" "$work/ag2.sh"; echo more >"$r/ag3.sh"; finish again
+is "直しと関係のないファイルでも、戻せば未対応に戻る" "指摘「$r1/AG」（high）が未対応" "$(gate false 10)"
+rb resolve "$r1" AG fixed "直しは残っている" --by "$r2" >/dev/null; rb comment >"$work/comment.md"
+is "そのあとを見た記録で閉じ直せば通る" " fixed" "$(gate false 10) $(status_of AG)"
+# ほかのブランチの指摘を閉じたブランチで、直しを外す
+found feature/cl1 cl.sh high CL; g reset -q; mv "$r/cl.sh" "$work/cl.sh"
+fresh feature/cl2; cp "$work/cl.sh" "$r/cl.sh"; echo '# note' >>"$r/cl.sh"; echo y >"$r/cl-fix.sh"; finish cl
+rb resolve "$r1" CL fixed "cl-fix.sh で直した" --by "$r2" >/dev/null; mv "$r/cl-fix.sh" "$work/cl-fix.sh"; echo '# more' >>"$r/cl.sh"; finish cl2
+is "閉じたブランチで直しを外すと、未対応に戻る" "指摘「$r1/CL」（high）が未対応" "$(gate false 10)"
+is "同じブランチの未対応の指摘も、題名を PR に載せない" "未対応の指摘" "$(status_of CL .title)"
+is "未対応に戻った、ほかのブランチの指摘も、題名を PR に載せない" "0 1" "$(grep -c '題名-CL' "$work/comment.md") $(rb comment 2>&1 >/dev/null | grep -c '題名-CL')"
+# 変更そのものをやめて直す
+found feature/wd wd.sh high WD
+expect "止めている指摘の番号が出る" ng "$r1 の WD" rb check code
+g reset -q; mv "$r/wd.sh" "$work/wd.sh"; echo w2 >"$r/wd2.sh"; finish wd
+is "変更をやめても、自動では閉じない" "指摘「$r1/WD」（high）が未対応" "$(gate false 10)"
+expect "変更をやめたときも、--by が要る" ng "（--by）が要る" rb resolve "$r1" WD fixed "やめた"
+expect "変更をやめたあとを見た記録で閉じられる" ok "直した証拠: wd.sh、wd2.sh" rb resolve "$r1" WD fixed "変更をやめた" --by "$r2"
+rb comment >"$work/comment.md"
+is "変更をやめて閉じれば、関門を通る" " fixed" "$(gate false 10) $(status_of WD)"
+cp "$work/wd.sh" "$r/wd.sh"; g add -A
+expect "やめた変更を元の中身で戻すと止まり、指摘の番号が出る" ng "$r1 の WD" rb check code
+fresh feature/inject; echo ij >"$r/ij.sh"; g add -A; plan code; r1="$id"
+result '[{"id":"IJ","lens":"correctness","severity":"low","file":"ij.sh","title":"t","keep":"x","undo":[{"path":"ij.sh"}],"closed_on":"z"}]'; rb record "$id" "$work/res.json" >/dev/null
+is "結果に混ざった内部の欄は残さない" "file,id,lens,severity,status,title" "$(jq -r '.findings[0] | keys | join(",")' "$r/.git/claude-review/code/$r1.json")"
+expect "そのあとの確認も動く" ok "" rb check code
+fresh feature/badfile; echo bf >"$r/bf.sh"; g add -A; plan code; result '[{"id":"BF","lens":"correctness","severity":"high","file":["bf.sh"],"title":"t"}]'
+expect "file が文字列でない指摘は記録しない" ng "形の正しくない指摘" rb record "$id" "$work/res.json"
+# 直したブランチを取り込む前に、同じファイルを触る別のブランチ
+found feature/par1 par.sh high PA; echo fixed >"$r/par.sh"; echo t >"$r/par-test.sh"; g add -A; seen code; rb resolve "$r1" PA fixed "直した" --by "$id" >/dev/null; g commit -q -m par
+fresh feature/par2; echo other >"$r/par.sh"; finish par2
+is "ほかのブランチで正しく閉じた指摘は、同じファイルを触るだけの PR を止めない" " " "$(gate false 10) $(status_of PA)"
+g switch -q --detach refs/remotes/origin/develop; echo bad-dc >"$r/dc.sh"; g add -A; plan code; r1="$id"
+result '[{"id":"DC","lens":"correctness","severity":"high","file":"dc.sh","title":"t"}]'; rb record "$id" "$work/res.json" >/dev/null; g reset -q; mv "$r/dc.sh" "$work/dc.sh"
+fresh feature/dc1; echo fixed >"$r/dc.sh"; echo t >"$r/dc-fix.sh"; g add -A; seen code; rb resolve "$r1" DC fixed "直した" --by "$id" >/dev/null; g commit -q -m dc
+fresh feature/dc2; echo zz >"$r/dc-unrelated.sh"; finish dc2
+is "ブランチのないときの指摘も、閉じれば、関係のない PR を止めない" " " "$(gate false 10) $(status_of DC)"
+fresh feature/kept; cp "$work/dc.sh" "$r/dc.sh"; g add -A; g commit -q -m base2; g update-ref refs/keep/dev refs/remotes/origin/develop; g update-ref refs/remotes/origin/develop HEAD
+g switch -q -c feature/kept2; echo kk >"$r/kept-other.sh"; finish kept
+is "直す前の中身が向き先に入っていれば、どのブランチでも未対応に戻る" "指摘「$r1/DC」（high）が未対応" "$(gate false 10)"
+g update-ref refs/remotes/origin/develop refs/keep/dev
+fresh feature/conf1; echo c1 >"$r/conf.sh"; g add -A; g commit -q -m c1; fresh feature/conf2; echo c2 >"$r/conf.sh"; g add -A; g commit -q -m c2
+g merge -q feature/conf1 >/dev/null 2>&1; echo e >"$r/conf-extra.sh"; g add conf-extra.sh
+expect "衝突の残った取り込みの途中では、plan を作らない" ng "ステージの中身を読めない" rb plan code
+g merge --abort; mv "$r/conf-extra.sh" "$work/" 2>/dev/null
+fresh feature/conf3; echo d1 >>"$r/README.md"; g add -A; g commit -q -m d1; fresh feature/conf4; echo d2 >>"$r/README.md"; g add -A; g commit -q -m d2
+g merge -q feature/conf3 >/dev/null 2>&1; echo e >"$r/conf-extra2.sh"; g add conf-extra2.sh
+expect "ドキュメントだけが衝突しているときも、plan を作らない" ng "ステージの中身を読めない" rb plan code
+g merge --abort; mv "$r/conf-extra2.sh" "$work/" 2>/dev/null
+fresh feature/redel; mv "$r/src/a.sh" "$work/a-redel.sh"; echo rd >"$r/rd.sh"; g add -A; plan code --full; r1="$id"
+result '[{"id":"RD","lens":"correctness","severity":"high","file":"src/a.sh","title":"消してはいけない"}]'; rb record "$id" "$work/res.json" >/dev/null
+echo back >"$r/src/a.sh"; g add -A; seen code; rb resolve "$r1" RD fixed "戻した" --by "$id" >/dev/null
+expect "消したことへの指摘を、戻して閉じれば通る" ok "" rb check code
+mv "$r/src/a.sh" "$work/a-redel2.sh"; g add -A
+expect "もう一度消すと止まる" ng "src/a.sh" rb check code
+found feature/nochange nc.sh high NC; plan code; result; rb record "$id" "$work/res.json" >/dev/null
+expect "何も変えずに見直した記録では、fixed にできない" ng "変わったファイルがない" rb resolve "$r1" NC fixed "直した" --by "$id"
+rb resolve "$r1" NC rejected "誤り。根拠" >/dev/null
+found feature/mode md.sh high MO; chmod +x "$r/md.sh"; g add -A; seen code; rb resolve "$r1" MO fixed "実行できるようにした" --by "$id" >/dev/null
+expect "実行の権限で直して閉じれば通る" ok "" rb check code
+chmod -x "$r/md.sh"; g add -A
+expect "実行の権限を戻すと止まる" ng "md.sh" rb check code
+found feature/cross1 cr.sh high CR; g reset -q; cp "$r/cr.sh" "$work/cr-bad.sh"; mv "$r/cr.sh" "$work/cr.sh"
+fresh feature/cross2; echo fixed >"$r/cr.sh"; g add -A; seen code; cp "$work/cr-bad.sh" "$r/cr.sh"; g add -A
+expect "別のブランチの記録で直したと分かれば、戻してあっても止めたままにする" ok "cr.sh" rb resolve "$r1" CR fixed "直した" --by "$id"
+expect "別のブランチでも、直す前の中身では止まる" ng "cr.sh" rb check code
+found feature/many many0.sh high MN; for i in $(seq 1 1500); do echo "$i" >"$r/a-rather-long-file-name-for-the-many-files-test-$i.sh"; done
+echo fixed >"$r/many0.sh"; g add -A; seen code
+expect "ファイルの多い記録でも閉じられる" ok "fixed にした" rb resolve "$r1" MN fixed "直した" --by "$id"
+found feature/med1 med-old.sh medium MD; g reset -q; mv "$r/med-old.sh" "$work/med.sh"
+fresh feature/med2; mv "$work/med.sh" "$r/med-old.sh"; echo '# note' >>"$r/med-old.sh"; finish med
+is "ほかのブランチの medium は、同じファイルでも拾わない" " " "$(gate false 10) $(status_of MD)"
+found feature/rm1 rm1.sh high RM; cp "$r/rm1.sh" "$work/rm1.sh"; mv "$r/rm1.sh" "$work/rm1.old"; echo new >"$r/rm2.sh"; g add -A; seen code
+expect "消して直したものを閉じられる" ok "直した証拠: rm1.sh、rm2.sh" rb resolve "$r1" RM fixed "消した" --by "$id"; cp "$work/rm1.sh" "$r/rm1.sh"; g add -A
+expect "消して閉じたファイルを、元の中身で戻すと止まる" ng "1 件ある: rm1.sh" rb check code
+fresh feature/rmfix; mv "$r/src/a.sh" "$work/a-del.sh"; g add -A; plan code --full; r1="$id"
+result '[{"id":"RF","lens":"correctness","severity":"high","file":"src/a.sh","title":"t"}]'; rb record "$id" "$work/res.json" >/dev/null
+fresh feature/delother; mv "$r/src/a.sh" "$work/a-del2.sh"; echo k >"$r/src/a.sh"; echo x >"$r/gone.sh"; g add -A; g commit -q -m base; g update-ref refs/keep/dev refs/remotes/origin/develop; g update-ref refs/remotes/origin/develop HEAD
+mv "$r/gone.sh" "$work/gone.sh"; finish gone
+is "消したファイルどうしは、同じ中身とみなさない" " " "$(gate false 10) $(status_of RF)"
+g update-ref refs/remotes/origin/develop refs/keep/dev
+g switch -q feature/rmfix; echo user >"$r/rmuser.sh"; g add -A; seen code
+rb resolve "$r1" RF fixed "使う側を直した" --by "$id" >/dev/null
+expect "消したことへの指摘を、ほかのファイルで直して閉じれば通る" ok "" rb check code
+fresh feature/nfix; echo n1 >"$r/n1.sh"; echo n2 >"$r/n2.sh"; g add -A; plan code; r1="$id"
+result '[{"id":"NX","lens":"correctness","severity":"high","title":"ファイルを決めない"}]'; rb record "$id" "$work/res.json" >/dev/null
+echo n1b >"$r/n1.sh"; g add -A; seen code; rb resolve "$r1" NX fixed "n1.sh を直した" --by "$id" >/dev/null
+expect "ファイルを決めない指摘を直して閉じれば、変えていないファイルも通る" ok "" rb check code
+echo n1 >"$r/n1.sh"; g add -A
+expect "ファイルを決めない指摘は、直したファイルを戻すと、全部のファイルで未対応に戻る" ng "2 件ある: n1.sh、n2.sh" rb check code
+fresh feature/backsec; echo bad >"$r/bs.sh"; g add -A; seen code; g commit -q -m bad
+plan security; r1="$id"; result '[{"id":"BS","lens":"attack","severity":"high","file":"bs.sh","title":"t"}]'; rb record "$id" "$work/res.json" >/dev/null
+echo good >"$r/bs.sh"; g add -A; seen code; g commit -q -m good; seen security; rb resolve "$r1" BS fixed "直した" --by "$id" >/dev/null
+rb comment >"$work/comment.md"
+is "push の前の指摘も、直して閉じれば通る" "" "$(gate false 10)"
+echo bad >"$r/bs.sh"; g add -A; seen code; g commit -q -m back
+expect "直す前の中身へ戻したコミットは、push の前に止まる" ng "$r1 の BS" rb check security
+expect "直す前の中身へ戻すと、PR の結果も作らない" ng "security の" rb comment
 
 fresh feature/lens
 for i in 1 2 3; do lines 50 "l$i" >"$r/l$i.sh"; g add -A; seen code; g commit -q -m "l$i"; done

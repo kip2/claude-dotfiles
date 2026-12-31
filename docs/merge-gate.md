@@ -22,8 +22,8 @@
 
 次の PR は、関門を通ってもユーザーがマージする。関門そのものを AI だけで緩められないようにするため。
 
-- CI・安全設定・品質チェックの設定、`merge-gate.json` の `protect` に書いた場所を変えるもの
-- テストか仕様を消すもの、`package.json` の `scripts` を変えるもの
+- CI・安全設定・テストと品質チェックの設定（`conftest.py`・`setup.cfg`・`pyproject.toml`・`vitest.workspace.ts` など。一覧はフックの `REVIEW_PATHS_RE`）、`merge-gate.json` の `protect` に書いた場所を変えるもの
+- テストか仕様を消すもの、`package.json` の `scripts` か、テストと点検の欄（`jest`・`mocha`・`eslintConfig` など。一覧はフックの `pkg_checks`）を変えるもの。依存だけを変えた `package.json` は、関門を通れば AI がマージできる
 - リリース（既定のブランチが develop のリポジトリの main 向け）
 
 ユーザーが特定の PR を止めたいときは、`hold` のラベルを付ける。AI がラベルを外そうとすると確認が出る。
@@ -108,7 +108,11 @@ push と一緒に流すと確認が出るもの: 上のほかで、ブランチ�
 ## 5. 限界
 
 - **レビューを本当に流したかは、機械では確かめられない。** フックが見るのは、結果のコメントの形と中身だけ。AI がうその結果を書けば通る。SKILL.md で禁じているが、強制ではない。
-- `REVIEW_PATHS_RE` にない品質の設定（`pyproject.toml`・`Cargo.toml` など）は、変えても止まらない。気になるものは、リポジトリごとに `protect` に書く。
+- `REVIEW_PATHS_RE` にない品質の設定は、変えても止まらない。気になるものは、リポジトリごとに `protect` に書く。`Cargo.toml` と `.cargo/config.toml` は見張らない（`Cargo.toml` は、依存を足す変更と見分けられないため）。Rust のリポジトリでは `protect` に書く。
+- `pyproject.toml` は見張る。pytest などの設定をここに書けるため。そのかわり、Python の依存を足すだけの PR も、ユーザーがマージする（2026-12-31 に決めた）。
+- テストの中身を緩める変更（確かめる値を変えるなど）は、名前では見分けられない。`protect` に `tests/` などを書けば、ユーザーに回る（このリポジトリには書いてある）。
+- テストや点検の道具そのものを、同じ名前のファイルやフォルダで差し替える変更は、名前の一覧では防ぎきれない（pytest のほかの Python の道具など）。気になる名前は、リポジトリごとに `protect` に書く。
+- `package.json` の依存の差し替えは見分けない。テストの道具の版や入手元を変えて（`file:` や `overrides` など）、テストを効かなくする変更は、AI レビューで気付くしかない。気になるリポジトリでは `protect` に `package.json` を書く。
 - どの観点も、同じ AI が見る。同じ見落としをすることがある。
 - フックが見るのは、Claude Code の Bash のコマンド。スクリプトの中に書かれた `gh` は見えない（前からの限界）。コマンドの名前そのものを隠す書き方（`git $'push'`、`G=git; $G push`、シェルの関数、先に登録してある git の alias）も、全部は見つけられない。main / develop を本当に守るのは、GitHub 側の保護（ruleset）。
 - 関門は、確かめた直後に向き先を変えられると気付けない。`--match-head-commit` が守るのは、先頭のコミットだけ。
