@@ -46,7 +46,7 @@ done
 
 # 手元の git の設定で、差分の見え方が変わらないようにする
 g() { git -C "$dir" -c core.quotepath=off -c diff.orderFile=/dev/null --literal-pathspecs "$@"; }
-DIFF=(diff --no-renames --no-ext-diff --no-textconv --no-color --ignore-submodules=none)
+DIFF=(diff --no-relative --no-renames --no-ext-diff --no-textconv --no-color --ignore-submodules=none)
 top="$(g rev-parse --show-toplevel 2>/dev/null)" || die "git のリポジトリではない: $dir"
 state="$(g rev-parse --path-format=absolute --git-common-dir)/claude-review"
 EMPTY="$(g hash-object -t tree /dev/null)" # 空のツリー
@@ -342,14 +342,15 @@ case "$cmd" in
                 elif .status == "open" and $p != "" and $now != $then then . + {status: "fixed", note: "指摘のあとに直し、もう一度レビューした"}
                 elif .status == "open" and $p != "" and ($paths[$p] | not) then empty # もう PR の差分にないファイル
                 else . end
-              # ほかのブランチで出て、このブランチで直したか誤りと示したのでもない指摘は、題名と元のブランチの名前（from）を、下で手元にだけ出す
+              # 未対応の指摘と、ほかのブランチで出て、このブランチで直したか誤りと示したのでもない指摘は、
+              # 題名とブランチの名前（from）を、下で手元にだけ出す
               | {id, bot, lens, severity, title, status, note: (.note // ""), closed_on}
-                + (if $mine or (.closed_on == $branch and (.status | IN("fixed", "rejected"))) then {} else {from: $r.branch} end)]}} end')" || die "結果をまとめられない"
+                + (if .status != "open" and ($mine or (.closed_on == $branch and (.status | IN("fixed", "rejected")))) then {} else {from: $r.branch} end)]}} end')" || die "結果をまとめられない"
     if [ "$(jq 'has("error")' <<<"$out")" = true ]; then jq -r .error <<<"$out" >&2; exit 1; fi
-    # 結果は PR に書かれ、公開のリポジトリでは誰でも読める。push していないブランチの名前や、直っていない弱点の題名は載せない
+    # 結果は PR に書かれ、公開のリポジトリでは誰でも読める。未対応の指摘とほかのブランチの指摘は、題名を載せない
     jq -r '[.ok.findings[] | select(has("from")) | "  \(.id)（\(.severity)・\(.status)）\(.title)。ブランチ: \(if .from == "" then "なし" else .from end)\(if .note != "" then "。理由: \(.note)" else "" end)"]
-      | if length > 0 then "ほかのブランチで出た指摘がある（題名は PR に載せない）。未対応（open）のものは、中身を確かめてから resolve で閉じること:", .[] else empty end' <<<"$out" >&2
-    json="$(jq '.ok | .findings |= map(del(.closed_on) | if has("from") then del(.from) + {title: "ほかのブランチで出た指摘", note: (if .status == "open" then "" else "手元の記録にある" end)} else . end)' <<<"$out")"
+      | if length > 0 then "未対応か、ほかのブランチで出た指摘がある（題名は PR に載せない）。未対応（open）のものは、中身を確かめてから resolve で閉じること:", .[] else empty end' <<<"$out" >&2
+    json="$(jq '.ok | .findings |= map(del(.closed_on) | if has("from") then del(.from) + {title: (if .status == "open" then "未対応の指摘" else "ほかのブランチで出た指摘" end), note: (if .status == "open" then "" else "手元の記録にある" end)} else . end)' <<<"$out")"
     printf '<!-- ai-review-gate -->\n## AI レビューの結果\n\n'
     jq -r 'def line: if .status == "skipped" then "動かしていない（\(.reason)）" else .lenses | join("・") end;
       "- コードレビュー役: \(.bots.code | line)", "- セキュリティレビュー役: \(.bots.security | line)",

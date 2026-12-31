@@ -179,6 +179,10 @@ for sev in critical high; do
   rb resolve "$r1" "K$sev" fixed "k を直した" --by "$r2" >/dev/null; rb comment >"$work/comment.md"
   is "$sev: 直した記録を示して閉じれば、通る" " fixed" "$(gate false 10) $(status_of "K$sev")"
 done
+found feature/k-own own.sh high OW; echo "# note" >>"$r/own.sh"; finish own
+is "同じブランチの未対応の指摘の題名は、手元（標準エラー）にだけ出る" "1 0" "$(rb comment 2>&1 >/dev/null | grep -c '題名-OW') $(grep -c '題名-OW' "$work/comment.md")"
+rb resolve "$r1" OW fixed "own.sh を直した" --by "$r2" >/dev/null; rb comment >"$work/comment.md"
+is "同じブランチで閉じた指摘は、題名を PR に載せる" "題名-OW" "$(status_of OW .title)"
 for sev in medium low; do
   found "feature/k-$sev" "k-$sev.sh" "$sev" "K$sev"; echo '# note' >>"$r/k-$sev.sh"; finish k
   is "$sev: 今までどおり、直して見直せば閉じる" " fixed" "$(gate false 10) $(status_of "K$sev")"
@@ -191,7 +195,7 @@ found feature/br1 br.sh critical BR; g reset -q; mv "$r/br.sh" "$work/br.sh"
 fresh feature/br2; mv "$work/br.sh" "$r/br.sh"; echo '# note' >>"$r/br.sh"; finish br
 is "別のブランチへ移って 1 行足しても、同じファイルの指摘は残る" "指摘「$r1/BR」（critical）が未対応" "$(gate false 10)"
 is "拾った指摘の題名とブランチの名前は、手元（標準エラー）にだけ出る" "1 1" "$(rb comment 2>&1 >/dev/null | grep -c '題名-BR。ブランチ: feature/br1') $(grep -c '題名-BR\|feature/br1' "$work/comment.md" | sed 's/^0$/1/;t;s/.*/0/')"
-is "PR に書く題名は、決まった文になる" "ほかのブランチで出た指摘" "$(status_of BR .title)"
+is "PR に書く題名は、決まった文になる" "未対応の指摘" "$(status_of BR .title)"
 rb resolve "$r1" BR fixed "br.sh を直した" --by "$r2" >/dev/null; rb comment >"$work/comment.md"
 is "別のブランチの指摘も、閉じれば通り、閉じたブランチの結果に残る" " fixed" "$(gate false 10) $(status_of BR)"
 found feature/sm1 sm-old.sh high SM; g reset -q; mv "$r/sm-old.sh" "$work/sm.sh"
@@ -280,6 +284,10 @@ expect "ほかのファイルで直して閉じれば通る" ok "" rb check code
 mv "$r/un2.sh" "$work/un2.sh"; g add -A
 expect "ほかのファイルの直しを外すと、また止まる" ng "un1.sh" rb check code
 expect "下のフォルダから流しても、直しがなくなったと分かる" ng "un1.sh" bash "$repo/hooks/review-bots.sh" check code -C "$r/src"
+g config diff.relative true
+expect "diff.relative の設定があっても、直した証拠は全部のファイルから探す" ok "直した証拠: un2.sh。" bash "$repo/hooks/review-bots.sh" resolve "$r1" UN fixed "un2.sh で直した" --by "$id" -C "$r/src"
+expect "diff.relative の設定があっても、下のフォルダの外を見る" ng "un1.sh" bash "$repo/hooks/review-bots.sh" check code -C "$r/src"
+g config --unset diff.relative
 cp "$work/un2.sh" "$r/un2.sh"; g add -N un2.sh
 expect "名前だけ登録した（git add -N）ファイルは、直しに数えない" ng "un1.sh" rb check code
 g add -A
@@ -323,6 +331,7 @@ found feature/cl1 cl.sh high CL; g reset -q; mv "$r/cl.sh" "$work/cl.sh"
 fresh feature/cl2; cp "$work/cl.sh" "$r/cl.sh"; echo '# note' >>"$r/cl.sh"; echo y >"$r/cl-fix.sh"; finish cl
 rb resolve "$r1" CL fixed "cl-fix.sh で直した" --by "$r2" >/dev/null; mv "$r/cl-fix.sh" "$work/cl-fix.sh"; echo '# more' >>"$r/cl.sh"; finish cl2
 is "閉じたブランチで直しを外すと、未対応に戻る" "指摘「$r1/CL」（high）が未対応" "$(gate false 10)"
+is "同じブランチの未対応の指摘も、題名を PR に載せない" "未対応の指摘" "$(status_of CL .title)"
 is "未対応に戻った、ほかのブランチの指摘も、題名を PR に載せない" "0 1" "$(grep -c '題名-CL' "$work/comment.md") $(rb comment 2>&1 >/dev/null | grep -c '題名-CL')"
 # 変更そのものをやめて直す
 found feature/wd wd.sh high WD

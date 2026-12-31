@@ -883,6 +883,9 @@ pr_state ok
 # テストと点検の設定は、どの階層でも、ユーザーに回す
 for f in conftest.py tests/unit/conftest.py setup.cfg pyproject.toml packages/a/pyproject.toml noxfile.py .coveragerc \
   ruff.toml .ruff.toml mypy.ini .mypy.ini .pytest.ini .flake8 .pylintrc GNUmakefile .pre-commit-config.yaml \
+  pytest backend/_pytest sub/.claude .github .husky _pytest.py pytest.abi3.so backend/pytest/__main__.py sitecustomize/__init__.py pytest.pyc playwright.ci.config.ts vite.test.config.ts cypress-ci.config.ts jest-e2e.json \
+  vite.config.ts jest.config.js vitest.config.ts playwright.config.ts \
+  shellcheckrc .pnp.data.json .pnp.js .pnpmfile.mjs pytest.py setup.py sitecustomize.py pytest/__main__.py _pytest/x.py vitest.unit.config.ts jest.e2e.config.js \
   .config/mise/config.toml .mise/config.toml mise-tasks/test .tool-versions .pnp.cjs .pnp.loader.mjs \
   .yarnrc .yarnrc.yml .yarn/plugins/x.cjs deno.json .golangci.yml .oxlintrc.json mise.toml .mise.local.toml pylintrc.toml \
   .justfile tox.toml Taskfile.dist.yml taskfile.yml .pnpmfile.cjs \
@@ -894,13 +897,13 @@ for f in conftest.py tests/unit/conftest.py setup.cfg pyproject.toml packages/a/
   pr_state "file:$f"
   check DENY auto "$M"
 done
-for k in workspaces jest vitest mocha ava tap nyc c8 babel eslintConfig eslintIgnore prettier stylelint xo standard lint-staged husky simple-git-hooks pre-commit wireit nx config; do
+for k in workspaces packageManager devEngines volta pnpm jest vitest mocha ava tap nyc c8 babel eslintConfig eslintIgnore prettier stylelint xo standard lint-staged husky simple-git-hooks pre-commit wireit nx config; do
   echo "  （package.json に足した欄: $k）"
   pr_state "pkgfield:$k"
   check DENY auto "$M"
 done
 # ふつうのソースと、依存や説明の欄だけの変更は、今までどおり通す。Cargo.toml は見張らない（docs/merge-gate.md の 5 節）
-for s in file:src/app.py file:src/conftest_helper.py file:src/ruff.toml.py file:Cargo.toml pkgfield:devDependencies pkgfield:description pkgaddplain; do
+for s in file:src/app.py file:src/conftest_helper.py file:src/ruff.toml.py file:src/pytest_plugin.py file:docs/github.md file:Cargo.toml pkgfield:devDependencies pkgfield:description pkgaddplain; do
   echo "  （PR の状態: $s）"
   pr_state "$s"
   check PASS auto "$M"
