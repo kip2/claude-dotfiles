@@ -101,19 +101,21 @@ range() { # range <役>
 
 # 対象のファイルの一覧（JSON）を FILES に入れる
 #   fp が指紋、now が後の中身、docs がドキュメントか、lines が増えた行と減った行の合計（バイナリは数えられないので、大きい変更とみなして 1000）
+#   cut がテストの行かファイルを消したか（名前の変更は、消したものと足したものに分かれる）。確かめる値を緩める変更はテストの結果に出ないので、小さい変更でも tests の観点で見る
 load_files() {
   g "${DIFF[@]}" --raw --no-abbrev -z "${ENDS[@]}" >"$tmp1" || die "差分が読めない"
   g "${DIFF[@]}" --text --numstat -z "${ENDS[@]}" >"$tmp2" || die "差分が読めない"
   [ -z "$(tr -cd '\n' <"$tmp1" | tr '\n' x)" ] || die "名前に改行の入ったファイルがある。確かめられないので、名前を変えること"
   iconv -f UTF-8 -t UTF-8 "$tmp1" >/dev/null 2>&1 || die "名前が UTF-8 でないファイルがある。確かめられないので、名前を変えること"
   FILES="$(jq -nc --slurpfile raw <(tr '\0' '\n' <"$tmp1" | jq -Rnc '[inputs] | [range(0; length; 2) as $i | {k: .[$i], p: .[$i + 1]}]') \
-    --slurpfile num <(tr '\0' '\n' <"$tmp2" | jq -Rnc '[inputs | capture("^(?<a>[0-9-]+)\t(?<d>[0-9-]+)\t(?<p>.*)$") | {key: .p, value: (if .a == "-" then 1000 else (.a | tonumber) + (.d | tonumber) end)}] | from_entries') \
+    --slurpfile num <(tr '\0' '\n' <"$tmp2" | jq -Rnc '[inputs | capture("^(?<a>[0-9-]+)\t(?<d>[0-9-]+)\t(?<p>.*)$") | {key: .p, value: (if .a == "-" then {lines: 1000, del: 1} else {lines: ((.a | tonumber) + (.d | tonumber)), del: (.d | tonumber)} end)}] | from_entries') \
     --argjson c "$cfg" '
     $raw[0] | map((.k | split(" ")) as $k | ($k[0][1:]) as $om | {
       path: .p, fp: "\($om) \($k[1]) \($k[2]) \($k[3]) \(.p)", now: "\($k[1]) \($k[3])",
       # 実行できるファイル・リンク・サブモジュールは、名前がドキュメントでも、ドキュメントとして扱わない
       docs: ((.p | test($c.docs)) and (.p | test($c.not_docs) | not) and ([$om, $k[1]] | all(IN("100644", "000000")))),
-      lines: ($num[0][.p] // 1)})')" || die "差分の一覧が読めない"
+      lines: ($num[0][.p].lines // 1), del: ($num[0][.p].del // 0)}
+      | .cut = ((.docs | not) and (.del > 0 or (.now | startswith("000000 "))) and (.path | test($c.tests))) | del(.del))')" || die "差分の一覧が読めない"
   [ -n "$FILES" ] || die "差分の一覧が読めない"
 }
 
@@ -210,7 +212,7 @@ case "$cmd" in
       --argjson now "$(date +%s)" --argjson full "$full" --slurpfile ff <(printf '%s' "$PENDING") --argjson c "$cfg" '
       $ff[0] as $f | ([$f[].lines] | add) as $n | ($full == 0 and $n <= $c.small_lines) as $small
       | {id: $id, bot: $bot, recorded: false, started: $now, branch: $branch, tree: $tree, lines: $n,
-         lenses: $c[$bot][if $small then "small" else "full" end], files: $f, findings: [], diff: $diff,
+         lenses: ($c[$bot][if $small then "small" else "full" end] | if $bot == "code" and any($f[]; .cut) and index("tests") == null then . + ["tests"] else . end), files: $f, findings: [], diff: $diff,
          model: (if $small then $c.light_model else null end), root: $top}' >"$state/$BOT/$id.json"
     jq '{needed: true, id, lenses, model, lines, diff, root, files: [.files[].path]}' "$state/$BOT/$id.json" ;;
 
@@ -279,21 +281,17 @@ case "$cmd" in
     g symbolic-ref -q HEAD >/dev/null || die "ブランチの上にいない。同じブランチの指摘を拾えないので、PR のブランチに移ってから流すこと"
     head="$(g rev-parse HEAD)"; mode=pr; rev="$head"; range code; load_files; load_runs
     pr="$FILES"; mbase="$A"
-    # コードレビュー役は、コミットごとに見た記録も使う。取り込みのコミットの中で変えたファイルは、PR 全体（--pr）で見たものだけを数える
-    commits='[]'; merged='[]'
+    # コードレビュー役は、コミットごとに見た記録も使う（取り込みのコミットは、commit の前に見ないので数えない）
+    commits='[]'
     if [ "$mbase" = "$EMPTY" ]; then revs="$(g rev-list "$head")"; else revs="$(g rev-list "$mbase..$head")"; fi
     for c in $revs; do
-      if g rev-parse -q --verify "$c^2" >/dev/null; then
-        g diff-tree --cc --name-only --no-commit-id -r "$c" >"$tmp2"
-        merged="$(jq -Rnc --argjson m "$merged" '$m + [inputs]' <"$tmp2")"
-      else
-        mode=commit; rev="$c"; range code; load_files
-        commits="$(jq -nc --slurpfile a <(printf '%s' "$commits") --slurpfile b <(printf '%s' "$FILES") '$a[0] + $b[0]')"
-      fi
+      if g rev-parse -q --verify "$c^2" >/dev/null; then continue; fi
+      mode=commit; rev="$c"; range code; load_files
+      commits="$(jq -nc --slurpfile a <(printf '%s' "$commits") --slurpfile b <(printf '%s' "$FILES") '$a[0] + $b[0]')"
     done
     tree_json "$head" >"$tmp2" || die "ファイルの一覧が読めない"
     out="$(jq -n --arg head "$head" --arg base "$mbase" --arg branch "$(g symbolic-ref --short -q HEAD)" --arg empty "$(g hash-object -t blob /dev/null)" --argjson c "$cfg" \
-      --slurpfile prf <(printf '%s' "$pr") --slurpfile cf <(printf '%s' "$commits") --argjson merged "$merged" \
+      --slurpfile prf <(printf '%s' "$pr") --slurpfile cf <(printf '%s' "$commits") \
       --slurpfile codef <(printf '%s' "$CODE") --slurpfile secf <(printf '%s' "$SEC") \
       --slurpfile treef "$tmp2" "$JQ_LIB"'
       $prf[0] as $pr | $cf[0] as $commits | $codef[0] as $code | $secf[0] as $sec | $treef[0] as $tree
@@ -303,10 +301,20 @@ case "$cmd" in
       | ($code | seen($tree)) as $cs | ($sec | seen($tree)) as $ss
       | ($commits | group_by(.path) | map({key: .[0].path, value: map(.fp)}) | from_entries) as $by_path
       # あるファイルを、ある観点で見終わっているか
-      | def ok_code($f; $l): (($cs[$f.fp] // []) | index($l)) != null
-          or (($merged | index($f.path)) == null and (($by_path[$f.path] // []) | length > 0 and all(.[]; ($cs[.] // []) | index($l) != null)));
+      # コードレビュー役は、PR の差分そのものを見たか、見た差分だけで、向き先の中身から PR の中身までたどれるときに、見終わったとする。
+      # たどれないのは、見ていない変更があるとき。取り込みのコミットで変えた・向き先の変更を捨てたときも、これで分かる
+      | def before: split(" ") | "\(.[0]) \(.[2])";
+        def after: split(" ") | "\(.[1]) \(.[3])";
+        def reach($steps): . as $now | ($now + [$steps[] | select(before | IN($now[])) | after] | unique) as $next
+          | if ($next | length) == ($now | length) then $now else $next | reach($steps) end; # $now の中身から、$steps の差分でたどれる中身の全部
+        def ok_code($f; $l): (($cs[$f.fp] // []) | index($l)) != null
+          or ([($by_path[$f.path] // [])[] | select(($cs[.] // []) | index($l) != null)] as $steps
+            | [$f.fp | before] | reach($steps) | index($f.fp | after) != null);
         def ok_sec($f; $l): (($ss[$f.fp] // []) | index($l)) != null;
-        [("code", "security") as $b | $c[$b][$size][] as $l | $src[] | . as $f
+        # 観点と、それが要るファイル。テストの行を消したファイルは、小さい変更でも tests の観点が要る
+        def needs($b): $c[$b][$size] as $ls | ($ls[] | {l: ., f: $src[]}),
+          (if $b == "code" and ($ls | index("tests")) == null then {l: "tests", f: ($src[] | select(.cut))} else empty end);
+        [("code", "security") as $b | needs($b) | .l as $l | .f as $f | $f
           | select((if $b == "code" then ok_code($f; $l) else ok_sec($f; $l) end) | not) | {b: $b, l: $l, p: .path}] as $lack
       | if ($lack | length) > 0 then
           {error: ("まだ見ていない分がある: " + ($lack | group_by(.b) | map("\(.[0].b) の \(map(.l) | unique | join("・"))（\(map(.p) | unique | .[0:5] | join("、"))）") | join(" / "))
@@ -316,7 +324,7 @@ case "$cmd" in
           | ([$pr[].path] | map({key: ., value: true}) | from_entries) as $paths
           # 消したファイルと空のファイルは、中身が同じでも、同じものとはみなさない
           | ([$pr[].now | select(startswith("000000 ") | not) | split(" ")[1] | select(. != $empty) | {key: ., value: true}] | from_entries) as $blobs
-          | def bot($b): if ($src | length) == 0 then {status: "skipped", reason: "ドキュメントだけの変更"} else {status: "pass", lenses: $c[$b][$size]} end;
+          | def bot($b): if ($src | length) == 0 then {status: "skipped", reason: "ドキュメントだけの変更"} else {status: "pass", lenses: ([needs($b).l] | reduce .[] as $l ([]; if index($l) then . else . + [$l] end))} end;
           {ok: {version: 2, head: $head, base: $base, bots: {code: bot("code"), security: bot("security")},
             findings: [($code + $sec)[] | . as $r
               | (.branch == $branch) as $mine

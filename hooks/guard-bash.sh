@@ -1467,7 +1467,7 @@ pkg_checks() { # pkg_checks <owner/repo> <ref> <パス>
 #   8. テストの結果: 設定の results に書かれた、向き先より減っていない印のジョブが、この PR の CI で成功している（「なし」と理由があれば見ない）
 #   9. AI レビュー: リポジトリの持ち主が書いた、その SHA のレビュー結果のコメントがあり、2 つのレビュー役の観点がそろい、重大な指摘が残っていない（review-gate.jq）
 merge_gate() {
-  local repo n sha pr base runs cmp files reason bad head_checks base_checks manifest jobs id tree specs review rcfg docs_only lines mbase hb events changed siblings counted event one pr_jobs
+  local repo n sha pr base runs cmp files reason bad head_checks base_checks manifest jobs id tree specs review rcfg docs_only lines mbase hb events changed siblings counted event one pr_jobs tests_cut
   local re='^[[:blank:]]*gh[[:blank:]]+pr[[:blank:]]+merge[[:blank:]]+([0-9]+)[[:blank:]]+--(squash|merge)([[:blank:]]+--delete-branch)?[[:blank:]]+--match-head-commit[[:blank:]]+([0-9a-f]{40})[[:blank:]]*$'
 
   repo="$(target_repo pr "")"
@@ -1632,16 +1632,20 @@ merge_gate() {
   rcfg="$(jq -c --argjson m "$manifest" '. * ($m.review // {})' "$(dirname "$REVIEW_GATE_JQ")/review-bots.json" 2>/dev/null)" || deny "レビュー役の設定（review-bots.json）が読めないため止めた"
   docs_only="$(jq -rs --argjson c "$rcfg" '(add // []) | length > 0 and all(.[]; [.filename, (.previous_filename // empty)] | all((test($c.docs)) and (test($c.not_docs) | not)))' <<<"$files" 2>/dev/null)" || docs_only=""
   lines="$(jq -rs --argjson c "$rcfg" '[(add // [])[] | select([.filename, (.previous_filename // empty)] | all((test($c.docs)) and (test($c.not_docs) | not)) | not) | (.additions + .deletions)] | add // 0' <<<"$files" 2>/dev/null)" || lines=""
+  # テストのファイルで行が消えたか。確かめる値を緩める変更はテストの結果に出ないので、小さい変更でも tests の観点を求める
+  # 名前を変えたファイルは、消えた行のあった前の名前で見る（review-bots.sh は「消した」と「足した」に分けて数えるので、それに合わせる。行が消えていなくても数える）
+  tests_cut="$(jq -rs --argjson c "$rcfg" 'any((add // [])[]; (.previous_filename // .filename) as $p
+    | ($p | test($c.tests) and ((test($c.docs) and (test($c.not_docs) | not)) | not)) and (.status == "renamed" or (.deletions // 0) > 0))' <<<"$files" 2>/dev/null)" || tests_cut=""
   mbase="$(jq -r '.merge_base_commit.sha // ""' <<<"$cmp" 2>/dev/null)" || mbase=""
   [[ "$mbase" =~ ^[0-9a-f]{40}$ ]] || deny "PR #$n と $base の共通の祖先が読めないため止めた"
-  [ -n "$docs_only" ] && [ -n "$lines" ] || deny "PR #$n の変更の大きさが読めないため止めた"
+  [ -n "$docs_only" ] && [ -n "$lines" ] && [ -n "$tests_cut" ] || deny "PR #$n の変更の大きさが読めないため止めた"
   [ -f "$REVIEW_GATE_JQ" ] || deny "AI レビューの確認に使う $REVIEW_GATE_JQ がないため止めた"
   review="$(gh_get "repos/$repo/issues/$n/comments?per_page=100" --paginate)" || deny "PR #$n のコメントを GitHub から読めないため止めた"
   review="$(jq -rs --arg owner "${repo%%/*}" '
     [(add // [])[] | select(((.user.login // "") | ascii_downcase) == ($owner | ascii_downcase)) | select((.body // "") | startswith("<!-- ai-review-gate -->"))]
     | sort_by(.id) | last | .body // ""' <<<"$review" 2>/dev/null)" || deny "PR #$n のコメントが読めないため止めた"
   [ -n "$review" ] || deny "PR #$n はマージできない：AI レビューの結果のコメントがない。pr-gate スキルの手順で、レビュー役の結果を PR に書くこと"
-  reason="$(printf '%s' "$review" | jq -rRs --arg sha "$sha" --arg base "$mbase" --argjson docs_only "$docs_only" --argjson lines "$lines" --argjson cfg "$rcfg" -f "$REVIEW_GATE_JQ" 2>/dev/null)" || deny "PR #$n の AI レビューの結果が読めないため止めた"
+  reason="$(printf '%s' "$review" | jq -rRs --arg sha "$sha" --arg base "$mbase" --argjson docs_only "$docs_only" --argjson lines "$lines" --argjson tests_cut "$tests_cut" --argjson cfg "$rcfg" -f "$REVIEW_GATE_JQ" 2>/dev/null)" || deny "PR #$n の AI レビューの結果が読めないため止めた"
   [ -z "$reason" ] || deny "PR #$n はマージできない（AI レビュー）：$reason"
 
   if simple_cmd; then allow "PR #$n は、マージの関門（テスト・AI レビュー・CI）をすべて通った"; fi

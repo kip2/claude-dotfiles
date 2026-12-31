@@ -116,6 +116,11 @@ mg switch -q -c feature/less develop; mv "$m/tests/two" "$work/"; merged less
 expect "テストが減っても、CI は失敗にしない" ok "" all
 expect "テストが減ったら、印を付けない" ng "" kept
 expect "消えたテストの名前が、まとめに出る" ok "tests/two" cat "$work/sum"
+cp "$m/run-tests.sh" "$work/run-tests.keep"; mconf '.results.run = "bash run-tests.sh; mv \"$OUT\" \"$OUT.moved\""'; mg add -A; mg commit -q -m moved
+mg switch -q -c feature/moved; echo 1 >"$m/tests/four"; merged moved
+expect "測る道具が結果のフォルダごと消しても、失敗にしない" ok "" all
+expect "結果のフォルダが消えたら、印を付けない" ng "" kept
+mconf '.results.run = "bash run-tests.sh"'; mg add -A; mg commit -q -m unmoved
 mg switch -q -c feature/rmsrc develop; mv "$m/b.js" "$work/"; merged rmsrc; all >/dev/null 2>&1
 expect "ソースを消した PR は、網羅率が減ったとみなさない" ok "" kept
 mg switch -q -c feature/dilute develop; { printf '1\n0\n'; for _ in $(seq 1 200); do echo 1; done; } >"$m/b.js"; merged dilute; all >/dev/null 2>&1
@@ -159,6 +164,9 @@ done
 expect "results-compare は、向き先と PR を正しい順で渡す" ok "BASE: \${{ runner.temp }}/results/base HEAD: \${{ runner.temp }}/results/head" bash -c 'tr -s " \n" " "' < <(body results-compare)
 expect "比べた答えを、印のジョブに渡す" ok "outputs: kept: \${{ steps.compare.outputs.kept }}" bash -c 'tr -s " \n" " "' < <(body results-compare)
 expect "比べる手順に、答えを読むための id がある" ok "id: compare run: if" bash -c 'tr -s " \n" " "' < <(body results-compare)
+for s in base compare; do
+  expect "results-$s は、向き先の版まで取り出す" ok "fetch-depth: 2 " bash -c 'tr -s " \n" " "' < <(body "results-$s")
+done
 expect "前のジョブが失敗しても動くのは ci-ok だけ" ok "1" grep -c 'always()\|failure()\|cancelled()' "$yml"
 for f in ci/results.sh ci/compare-results.py ci/run.sh workflows/ci.yml; do
   expect "本体とひな形が同じ: $f" ok "" cmp "$base/skills/new-project/template/.github/$f" "$repo/.github/$f"

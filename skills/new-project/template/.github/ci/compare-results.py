@@ -92,7 +92,7 @@ def read_coverage(folder, side, files_path):
     # モノレポのパッケージからのパスなどは、変えたファイルと突き合わず、同じ名前の別のファイルとも混ざる
     unknown = sorted(set(files) - known)
     if unknown:
-        raise Unmeasured(f"{side}の網羅率に、リポジトリの先頭からのパスでないか、git にないファイルがある（{plain(unknown[0])}）")
+        raise Unmeasured(f"{side}の網羅率に、リポジトリの先頭からのパスでないか、git にないファイルがある（`{plain(unknown[0])}`）")
     return files
 
 
