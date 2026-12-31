@@ -143,6 +143,14 @@ expect "PR 側のテストが失敗したら、印を付けない" ng "" kept
 res="$work/res-nothing"
 expect "結果がまるごとなくても、失敗にしない" ok "" job results-compare
 expect "結果がまるごとなければ、印を付けない" ng "" kept
+away="$work/away"; mkdir -p "$away"; mg switch -q --detach merge-add
+expect "別の場所から、相対パスで測れる" ok "" bash -c 'cd "$1" && bash "$2/.github/ci/results.sh" measure rel' _ "$away" "$m"
+expect "相対パスの結果は、流した場所にできる" ok "ok" cat "$away/rel/status"
+expect "相対パスの結果を、リポジトリの中に書かない" ng "" test -e "$m/rel"
+mg switch -q develop
+expect "相対パスの結果を、別の場所から比べられる" ok "減っていない" bash -c 'cd "$1" && GITHUB_SHA="$3" GITHUB_OUTPUT= bash "$2/.github/ci/results.sh" compare base head' _ "$work/res-add" "$m" "$(mg rev-parse merge-add)"
+expect "フォルダを渡さなければ、測らずに失敗する" ng "結果を置くフォルダがない" bash "$m/.github/ci/results.sh" measure
+expect "案内の例は、網羅率の書き出し先を結果のフォルダにしない" ok "" test -z "$(grep -rnsE 'reportsDirectory=[\\"]*\$\{?OUT' "$base/skills" "$base/docs")"
 merge="$(mg rev-parse develop)"
 expect "合わせたコミットでなければ、向き先のジョブは失敗する" ng "" job results-base
 mg switch -q develop; mconf '.results = {none:"理由"}'; mg add -A; mg commit -q -m none
