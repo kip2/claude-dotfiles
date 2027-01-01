@@ -62,13 +62,63 @@ workflow_emits_ci_ok() {
     }'
 }
 
+# 上げる 2 つのコミットの全履歴に、秘密情報がないかを gitleaks で調べる（0 = ない）
+# 新しい空のリポジトリに、その 2 つだけを送ってから調べる。手元の設定（git config・属性・置き換え・コミットしていない .gitleaksignore など）で、
+# 検査から漏れないようにするため。見逃すのは、develop にコミットした .gitleaksignore に書いたものだけ。一時フォルダは残る
+scan_commits() { # scan_commits <main のコミット> <develop のコミット>
+  (
+    d="$(mktemp -d)" || exit 2
+    unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1
+    mkdir "$d/ignore" && git init -q --bare "$d/repo" \
+      && git push -q --no-verify --no-follow-tags "$d/repo" "$1:refs/heads/main" "$2:refs/heads/develop" || exit 2
+    # 送り先を書き換える設定（url.*.insteadOf）で、空のリポジトリを調べて終わらないようにする
+    [ "$(git -C "$d/repo" rev-parse refs/heads/main refs/heads/develop)" = "$1"$'\n'"$2" ] || { echo "検査用のリポジトリに送れなかった" >&2; exit 2; }
+    if git cat-file -e "$2:.gitleaksignore" 2>/dev/null; then git cat-file blob "$2:.gitleaksignore" >"$d/ignore/.gitleaksignore" || exit 2; fi
+    cd "$d/repo" && gitleaks git --no-banner --redact --ignore-gitleaks-allow --gitleaks-ignore-path "$d/ignore" \
+      --log-opts="--full-history --all -m --root --no-color --text --no-ext-diff --no-textconv" .
+  )
+}
+
+# 今いる git リポジトリの、あるコミットの .github/ と、そこから CI が流す scripts/gen-qa-index.sh を、雛形と比べ、違いを標準出力に出す（0 = 同じ）
+# 作業ツリーは見ない。中身は git のオブジェクトの番号で比べる。ふつうのファイルでないもの・片方にしかないもの・読めないものは、どれも違いとして出す
+# （実行権限の違いは見ない。CI は bash から呼ぶため）
+github_dir_diff() { # github_dir_diff <コミット> <雛形の .github>
+  # 端末の表示を書き換える文字（タブと改行のほかの制御文字、文字の向きを変える・幅のない文字）で、違いを隠せないようにする
+  github_dir_diff_raw "$1" "$2" | LC_ALL=C tr '\000-\010\013-\037\177' '?' \
+    | LC_ALL=C sed 's/\xc2[\x80-\x9f]/?/g; s/\xe2\x80[\x8b-\x8f\xaa-\xae]/?/g; s/\xe2\x81[\xa0-\xaf]/?/g; s/\xef\xbb\xbf/?/g'
+  return "${PIPESTATUS[0]}"
+}
+github_dir_diff_raw() {
+  local rec mode oid f t rc=0
+  local -x GIT_NO_REPLACE_OBJECTS=1 # 手元だけの置き換え（git replace）を通さず、実際に上がる中身を見る
+  local -A seen=()
+  git rev-parse -q --verify "$1^{commit}" >/dev/null || { echo "読めないコミット: $1"; return 1; }
+  while IFS= read -r -d '' rec; do
+    f="${rec#*$'\t'}"; read -r mode _ oid <<<"${rec%%$'\t'*}"
+    t="$2/../$f"; seen[$f]=1
+    if [[ "$mode" == 100* ]] && [ -f "$t" ] && [ "$(git hash-object --no-filters -- "$t")" = "$oid" ]; then continue; fi
+    rc=1
+    printf '違う、または雛形にない: %q（%s）\n' "$f" "$mode"
+    if [[ "$mode" == 100* ]]; then
+      [ -f "$t" ] || t=/dev/null
+      diff -a -u --label 雛形 --label 上げるもの "$t" <(git cat-file blob "$oid") || true
+    fi
+  done < <(git ls-tree -r -z --full-tree "$1" .github/ scripts/gen-qa-index.sh)
+  while IFS= read -r -d '' t; do
+    f="${t#"$2/../"}"
+    [ -n "${seen[$f]:-}" ] || { rc=1; printf '雛形にあるのに、ない: %q\n' "$f"; }
+  done < <(find "$2/../.github" "$2/../scripts/gen-qa-index.sh" -type f -print0)
+  return "$rc"
+}
+
 # 今いる git リポジトリの、あるブランチに、どの PR でも ci-ok の結果を出す CI があるか（yes / no）
 local_ci_ok_state() { # local_ci_ok_state <ブランチ>
   local f
   while IFS= read -r f; do
     case "$f" in *.yml | *.yaml) ;; *) continue ;; esac
     if git show "$1:$f" | workflow_emits_ci_ok; then echo yes; return 0; fi
-  done < <(git ls-tree --name-only "$1" .github/workflows/)
+  done < <(git ls-tree --full-tree --name-only "$1" .github/workflows/)
   echo no
 }
 
@@ -110,6 +160,12 @@ ci_ok_state() { # ci_ok_state <owner/repo> <既定のブランチ>
     [ "$(gh api "repos/$1/actions/workflows/${found##*/}" --jq .state 2>/dev/null)" = active ] || { echo unknown; return 0; }
   done
   if ci_ok_seen "$1" "$2"; then echo yes; else echo unknown; fi
+}
+
+# 登録のもとにする ruleset を標準出力に出す。コミットにあるもの、なければ雛形のもの
+committed_ruleset() { # committed_ruleset <コミット> <雛形の .github>
+  local f=rulesets/protect-main-develop.json
+  GIT_NO_REPLACE_OBJECTS=1 git cat-file blob "$1:.github/$f" 2>/dev/null || cat "$2/$f"
 }
 
 # 登録する ruleset を標準出力に出す。ci-ok を必須にしてよいときは、元のファイルになければ（前のひな形など）足す。

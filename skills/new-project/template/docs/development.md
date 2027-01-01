@@ -108,7 +108,7 @@ gh pr create --base develop --fill
 - develop 向けの PR は、マージの関門を全部通れば Claude がマージしてよい（設計書と Q&A の記録も）。CI・安全設定・依存などを変える PR と、main 向けの PR は、人が GitHub の画面でマージする（条件は [../CLAUDE.md](../CLAUDE.md) 2 章、仕組みは [基本設計 8 章](02_design/basic_08_ci.md)）。
 - `main` / `develop` に直接 push・commit しようとすると、git のフック（`.githooks/`）が止める。
 
-並行する作業が 2 つ以上あるときは、まとめ用ブランチ `batch/<名前>` を develop から切り、各作業の PR を batch へ向ける。CI が通り、レビューで直すべき指摘がない PR は Claude が batch へマージしてよい。最後に `batch/<名前>` → `develop` の PR を 1 つ作り、develop 向けの PR と同じ条件でマージする（詳しくは [../CLAUDE.md](../CLAUDE.md) の「まとめ用ブランチ」）。
+並行する作業が 2 つ以上あるときは、まとめ用ブランチ `batch/<名前>` を develop から切り、各作業の PR を batch へ向ける。CI が通り、テストが減っておらず（`results-kept`）、`hold` のラベルがなく、レビューで直すべき指摘がない PR は Claude が batch へマージしてよい。最後に `batch/<名前>` → `develop` の PR を 1 つ作り、develop 向けの PR と同じ条件でマージする（詳しくは [../CLAUDE.md](../CLAUDE.md) の「まとめ用ブランチ」）。
 
 ```bash
 git switch -c batch/<名前> origin/develop

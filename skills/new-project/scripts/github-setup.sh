@@ -45,11 +45,11 @@ done
 [ -n "$name" ] || name="$(basename "$PWD")"
 
 problems=()
-ruleset_file=".github/rulesets/protect-main-develop.json"
-[ -f "$ruleset_file" ] || ruleset_file="$HOME/.claude/skills/new-project/template/.github/rulesets/protect-main-develop.json"
 checker="$HOME/.claude/hooks/check-remote-protection.sh"
-lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ruleset-lib.sh"
-[ -f "$lib" ] || die "$lib が見つかりません"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+lib="$script_dir/ruleset-lib.sh"
+template_github="$script_dir/../template/.github"
+[ -f "$lib" ] && [ -d "$template_github" ] || die "$lib か、雛形（$template_github）が見つかりません"
 # shellcheck source=/dev/null
 . "$lib"
 
@@ -83,11 +83,12 @@ for c in git gh jq gitleaks secret-tool; do
   command -v "$c" >/dev/null 2>&1 || die "$c が見つかりません（sudo pacman -S で入れてください）"
 done
 git rev-parse --git-dir >/dev/null 2>&1 || die "ここは git リポジトリではありません。プロジェクトのフォルダで実行してください"
+[ -z "$(git rev-parse --show-prefix)" ] || die "リポジトリの一番上のフォルダで実行してください: $(git rev-parse --show-toplevel)"
+export GIT_NO_REPLACE_OBJECTS=1 # 手元だけの置き換え（git replace）を通さず、実際に上がる中身を見る
 for b in main develop; do
   git rev-parse --verify -q "refs/heads/$b" >/dev/null || die "$b ブランチがありません（/new-project の 3 章を先に済ませてください）"
 done
 git remote get-url origin >/dev/null 2>&1 && die "origin がすでにあります（GitHub に上げ済みかもしれません）: $(git remote get-url origin)"
-[ -f "$ruleset_file" ] || die "ブランチ保護の設定（protect-main-develop.json）が見つかりません"
 [ -f "$checker" ] || die "$checker がありません（claude-project-template の README のとおりに ~/.claude に入れてください）"
 gh auth status >/dev/null 2>&1 || die "gh に Claude 用のトークンでログインしていません（claude-project-template の README の「Claude 用のトークン」）"
 admin_token="$(secret-tool lookup service github-setup account admin 2>/dev/null)" || admin_token=""
@@ -103,9 +104,14 @@ ok "前提は満たしています"
 
 # ============================================================
 step "2. 秘密情報の検査（全履歴）"
+# 上げるコミットを、検査の前に決める。あとから足されたコミットは、検査も確認もしていないので push しない
+main_sha="$(git rev-parse --verify refs/heads/main)" && develop_sha="$(git rev-parse --verify refs/heads/develop)" || die "main / develop のコミットが読めません"
 # 最初の push は git のフックを飛ばす（--no-verify）ので、pre-push の検査の代わりにここで調べる
-if ! gitleaks git --no-banner --redact . ; then
-  die "秘密情報らしきものが見つかりました。コミットから取り除いてから、もう一度実行してください"
+if git cat-file -e "$develop_sha:.gitleaksignore" 2>/dev/null; then
+  note ".gitleaksignore に書いた分は見逃されます。中身に覚えがなければ、中止してください"
+fi
+if ! scan_commits "$main_sha" "$develop_sha"; then
+  die "秘密情報らしきものが見つかったか、検査を流せませんでした（上の表示を見てください）。見つかったときは、コミットから取り除いてから、もう一度実行してください"
 fi
 ok "秘密情報は見つかりませんでした"
 
@@ -120,7 +126,15 @@ else
   note "Public なので、コード・ドキュメント・Q&A ログは誰でも見られます。"
 fi
 echo "  上げるファイル（develop ブランチ）:"
-git ls-tree -r --name-only develop | sed 's/^/    /'
+git ls-tree -r --name-only "$develop_sha" | sed 's/^/    /'
+for s in "$main_sha" "$develop_sha"; do
+  if d="$(github_dir_diff "$s" "$template_github")"; then
+    ok "CI と関門の設定（.github/）は、雛形のまま（${s:0:12}）"
+  else
+    note "CI と関門の設定（.github/）が、今の雛形と違います（${s:0:12}）。CI は push した時点で動き始めます。下の違いに覚えがなければ、中止してください"
+    sed 's/^/    /' <<<"$d"
+  fi
+done
 pause "この内容で GitHub に上げてよければ"
 
 # ============================================================
@@ -138,11 +152,18 @@ ok "origin を足しました"
 # ============================================================
 step "5. 最初の push（Claude 用のトークンで）"
 # main / develop の最初の push は git のフックが止めるので飛ばす（秘密情報は 2. で検査済み）
-while ! git push --no-verify -u origin main develop; do
+refs=("$main_sha:refs/heads/main" "$develop_sha:refs/heads/develop")
+while ! git push --no-verify --no-follow-tags origin "${refs[@]}"; do
   note "push できませんでした。Claude 用のトークンの Repository access が「All repositories」になっているか確かめてください。"
   note "（GitHub の Settings → Developer settings → Fine-grained tokens → Claude 用のトークン → Edit）"
-  note "「workflow」の権限がないと出たら、同じ画面の Repository permissions で Workflows を Read and write にしてください（CI のファイルを上げるため）。"
+  note "「workflow」の権限がないと出たら、Claude 用のトークンには足さないでください（CI のファイルを書き換えられると、マージの関門を越えられるため）。"
+  note "代わりに、別のターミナルの同じフォルダで、別のトークンで push してから Enter を押すと、続きから進みます（ふつうの git push では、同じ Claude 用のトークンが使われて、また断られます）。"
+  note "  git -c credential.helper= -c credential.https://github.com.helper= push --no-verify --no-follow-tags https://github.com/$repo.git ${refs[*]}"
+  note "  パスワードの欄に、このリポジトリだけ・期限 1 日・Contents と Workflows が Read and write の一時的なトークンを入れる。終わったら GitHub の画面で消す"
   pause "確かめたら（もう一度 push します）"
+done
+for b in main develop; do
+  git branch -q --set-upstream-to="origin/$b" "$b" || note "$b の push 先（upstream）を覚えさせられませんでした"
 done
 ok "main と develop を push しました"
 
@@ -166,19 +187,21 @@ try_setting() { # try_setting <説明> <Private で断られうるか: yes|no> <
 }
 
 # ci-ok を出す CI が develop にあるときだけ、ci-ok を必須のチェックにする（ないのに必須にすると、どの PR もマージできなくなる）
-has_ci_ok="$(local_ci_ok_state develop)"
+has_ci_ok="$(local_ci_ok_state "$develop_sha")"
 ruleset_tmp="$(mktemp)"
-if ruleset_json "$ruleset_file" "$has_ci_ok" >"$ruleset_tmp"; then
+ruleset_file="$(mktemp)"
+# 作業ツリーのものは使わない（コミットしていない変更は、上の確認に出ないため）
+if committed_ruleset "$develop_sha" "$template_github" >"$ruleset_file" && ruleset_json "$ruleset_file" "$has_ci_ok" >"$ruleset_tmp"; then
   if try_setting "ブランチ保護（ruleset）を登録" yes \
     api -X POST "repos/$repo/rulesets" --input "$ruleset_tmp" && [ "$has_ci_ok" != yes ]; then
     note "どの PR でも ci-ok の結果を出す CI がないので、ci-ok は必須のチェックに入れていません（CI が落ちていても、GitHub の画面ではマージできます）"
     problems+=("必須のチェック（ci-ok）。CI を入れてから、GitHub の画面で足す")
   fi
 else
-  note "ブランチ保護の設定（$ruleset_file）が読めません"
+  note "ブランチ保護の設定（.github/rulesets/protect-main-develop.json）が読めません"
   problems+=("ブランチ保護（ruleset）を登録")
 fi
-command rm -f -- "$ruleset_tmp"
+command rm -f -- "$ruleset_tmp" "$ruleset_file"
 try_setting "シークレットスキャンと push 保護を有効化" yes \
   api -X PATCH "repos/$repo" \
   -f 'security_and_analysis[secret_scanning][status]=enabled' \

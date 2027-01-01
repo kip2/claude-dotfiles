@@ -71,4 +71,10 @@ description: 自分のリポジトリの PR を、マージの関門（テスト
    - ruleset がある: 同じスクリプトが、`ci-ok` が必須でないリポジトリを知らせる（今ある ruleset は書き換えない）。GitHub の Settings → Rules → Rulesets → `protect-main-develop` で「Require status checks to pass」をオンにし、「Add checks」で `ci-ok`（GitHub Actions）を選び、「Do not require status checks on creation」もオンにして保存する。「Require branches to be up to date before merging」はオフのまま（1 つ入るたびに、ほかの PR を全部流し直すことになるため）。
    - そのあと `gh pr checks <番号> --required` に `ci-ok` が出れば、効いている。
 
-`.github/workflows/` を含む push は、gh のトークンに Workflows の権限がないと GitHub に断られる。断られたら、そのままユーザーに伝える。
+`.github/workflows/` を含む push は、gh のトークンに Workflows の権限がないと GitHub に断られる。断られたら、そのままユーザーに伝え、その push はユーザーにしてもらう。CI のファイルは、push した時点で、レビューやマージの前に動き始める。だから、次の順で頼む。
+
+1. **先に、ユーザー自身に差分を読んでもらう**: `git diff origin/<向き先>...<先頭のコミットの SHA> -- .github/`。見るところは `on:`・`permissions:`（`write` がないか）・`secrets`・足した Action・`run`。何を変えたかの説明も添える。`run` や `uses: ./…` が `.github/` の外のファイルを呼ぶなら、その差分も読んでもらう。差分が空なら、比べる相手がずれているので、push せずに止める。
+2. 読んで問題がなければ、確かめたコミットだけを push してもらう: `git -c credential.helper= -c credential.https://github.com.helper= push https://github.com/<owner>/<repo>.git <同じ SHA>:refs/heads/<ブランチ>`。パスワードの欄には、そのリポジトリだけ・期限 1 日・Contents と Workflows が Read and write の一時的なトークンを入れる（終わったら消す）。ふつうの `git push` では、ユーザーのターミナルでも Claude 用のトークンが使われて、また断られる。
+3. 終わったら、Claude が `git fetch origin` してから続ける。
+
+Claude 用のトークンに Workflows の書き込みを足すよう勧めない（CI のファイルを自由に書き換えられると、関門を越えられるため）。

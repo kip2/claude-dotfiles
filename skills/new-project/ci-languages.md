@@ -10,7 +10,7 @@
 | `merge-gate.json` の `stages.integration` | 結合テストか E2E があれば、`none` を消し、`"jobs": ["integration"]` と `run` を書く。なければ `none` に理由を書く |
 | `merge-gate.json` の `stages.static` | `run` の `bash .github/ci/static.sh` の後ろに、`&&` で足す |
 | `merge-gate.json` の `results` | `none` を消し、`"jobs": ["results-kept"]`・`run`・`coverage` を書く。**書き忘れると、テストが減っても気付けない** |
-| `merge-gate.json` の `protect` | 下の「守る場所」を足す。依存の一覧と lock ファイルは、よく使うものが初めから入っている。パスの先頭で比べるので、下のフォルダに置くものは、そのパスで足す |
+| `merge-gate.json` の `protect` | 下の「守る場所」を足す。依存の一覧と lock ファイルは、よく使うものが初めから入っている。パスの先頭で比べるので、下のフォルダに置くものは、そのパスで足す。**`run` から呼ぶスクリプトは、`package.json` の `scripts` などを通して間接に呼ぶものも、必ず足す**（中身を空にすれば、テストを流さずに成功させられるため） |
 | `ci.yml` の `stage`・`results-base`・`results-head` | 「用意」の Action を、3 つのジョブの checkout の後ろに同じ版で足す（`results-base` は「向き先の版にする」の後ろ）。`results-*` ではキャッシュを使わない |
 
 ジョブの名前は、`ci.yml` の `name` と同じにする。ジョブを足したら、`ci-ok` の `needs` にも足す。
@@ -46,6 +46,7 @@ bash .github/ci/results.sh measure <リポジトリの外の新しいフォル�
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
+          package-manager-cache: false
 ```
 
 ## Python（uv・pytest）
