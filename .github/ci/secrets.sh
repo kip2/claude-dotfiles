@@ -17,5 +17,5 @@ if [ -z "$bin" ]; then
   bin="$dir/gitleaks"
 fi
 # --ignore-gitleaks-allow: コードの中の「見逃してよい」の印を無視する（誤検知は .gitleaksignore に書く。ユーザーがマージする）
-# -m: マージコミットの中だけで足されたものも調べる
-"$bin" git --redact --no-banner --ignore-gitleaks-allow --log-opts="--full-history --all -m" .
+# -m: マージコミットの中だけで足されたものも調べる。--text など: .gitattributes で差分を出さない指定にしたファイルや、NUL の入ったファイルも調べる
+"$bin" git --redact --no-banner --ignore-gitleaks-allow --log-opts="--full-history --all -m --root --no-color --text --no-ext-diff --no-textconv" .

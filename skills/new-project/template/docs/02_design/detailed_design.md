@@ -17,8 +17,11 @@
 ├── env.example          # 環境変数の例（実値は .env、コミットしない）
 ├── .claude/             # Claude Code の安全設定（サンドボックス・権限ルール）
 ├── .githooks/           # git のフック（main / develop の保護）
-├── .github/rulesets/    # GitHub のブランチ保護の設定
-├── .github/workflows/   # CI（ドキュメントの点検など）
+├── .gitattributes       # Q&A の一覧がぶつかったら両方の行を残す
+├── .github/merge-gate.json # マージの関門の設定（テストのコマンド、ユーザーがマージする場所）
+├── .github/ci/          # CI の道具（手元でも流せる）
+├── .github/rulesets/    # GitHub のブランチ保護の設定（必須のチェック ci-ok を含む）
+├── .github/workflows/   # CI
 ├── docs/                # ドキュメント（Q&A ログは docs/qa/ に 1 件 1 ファイル）
 ├── scripts/             # 補助スクリプト
 └── （ソースコードは未定）
@@ -51,6 +54,8 @@
 （未定）
 
 ## 7. テスト方針
+
+段階ごとの方針は [基本設計 7 章](basic_07_testing.md)。ここには、対象のモジュールと方法を書く。
 
 | 種類 | 対象 | 方法 |
 |---|---|---|

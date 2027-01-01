@@ -47,18 +47,34 @@ description: 自分のリポジトリの PR を、マージの関門（テスト
 - `critical` と `high` は、直すか、誤りだと示すしかない。どちらもできなければ、マージせずにユーザーに任せる。
 - レビューを流せなかったら、マージせずにユーザーに伝える。
 
-## CI を入れる（関門の CI がないリポジトリ）
+## CI を入れる（既にあるリポジトリを、自動で進める仕組みに乗せる）
 
-`.github/merge-gate.json` が向き先のブランチにないと、フックは「先に入れること」と言って止める。
+`.github/merge-gate.json` が向き先のブランチにないと、フックは「先に入れること」と言って止める。新しいプロジェクトには、new-project スキルの雛形から初めから入る。
+
+**順番を守る: CI を入れる → 既定のブランチに入る → `ci-ok` を必須のチェックにする。** 先に必須にすると、`ci-ok` の結果が出ないので、どの PR もマージできなくなる。
 
 1. 作業ブランチで `bash ~/.claude/skills/pr-gate/scripts/install-ci.sh <作業ツリー>` を流す。今あるファイルは上書きしない。
 2. `.github/merge-gate.json` を、そのリポジトリに合わせる。
-   - ひな形の CI を使う: `unit`・`integration` に、テストのコマンド（`run`）とジョブの名前（`jobs`。`unit`・`integration`）を書く。lint・型チェック・ビルドは `static` の `run` に足す。
-   - 今の CI を使う: 各段階の `jobs` に、今のジョブの名前を書く。`run` は消す。足りない段階は、今の CI にジョブを足す。
+   - ひな形の CI を使う: `unit`・`integration` に、テストのコマンド（`run`）とジョブの名前（`jobs`。`unit`・`integration`）を書く。lint・型チェック・ビルドは `static` の `run` に足す。言語ごとの例は `~/.claude/skills/new-project/ci-languages.md`。
+   - 今の CI を使う: 各段階の `jobs` に、今のジョブの名前を書く。`run` は消す。足りない段階は、今の CI にジョブを足す。全部の結果をまとめる `ci-ok`（ひな形の `ci.yml` にある。`if: always()` と、`results-*` のほかの全部のジョブを並べた `needs`。`results-*` は、減ったときに飛ばされるので入れない）も足す。その CI の `pull_request` が `paths` などで絞られていたら外し、`branches` には develop と main の両方を入れる（当たらない PR で `ci-ok` の結果が出ないため）。
    - `results`（テストの結果の比べ）を書く。`run` は、テストを流して、JUnit の XML を `$OUT/tests.xml` に、網羅率（LCOV）を `$OUT/lcov.info` に書くコマンド。書き方は `.github/ci/results.sh` の先頭にある。vitest の例: `"run": "npm ci && cov=\"$(mktemp -d)\" && npx --no-install vitest run --reporter=junit --outputFile=\"$OUT/tests.xml\" --coverage --coverage.reporter=lcov --coverage.reportsDirectory=\"$cov\" && cp \"$cov/lcov.info\" \"$OUT/lcov.info\""`。網羅率の書き出し先に `$OUT` を直接渡さない（Vitest は、始めに書き出し先の中身を全部消すので、`measure` に渡したフォルダの中身が消える）。手元では `bash .github/ci/results.sh measure <リポジトリの外のフォルダ>` で、2 つのファイルができるかを確かめる。今の CI を使うなら、ひな形の `ci.yml` の `results-` で始まる 4 つのジョブも足す。測る仕組みがなければ `{"none": "理由"}`。何も書かないと、フックが止める。
    - 流すものがない段階は `{"none": "理由"}`。`secrets` と、仕様があるときの `formal` は `none` にできない。
-   - ほかに AI だけで変えさせたくない場所があれば `protect` に書く（パスの先頭。例: `"deploy/"`）。
-3. `bash .github/ci/run.sh all` で確かめ、PR を作る。**この PR はユーザーがマージする。**
-4. GitHub の側でも止めたいときは、ユーザーに、main / develop の ruleset の「Require status checks to pass」に `ci-ok` を足してもらう。
+   - `protect` には、ひな形の既定（依存の一覧と lock ファイル・CI が使うスクリプトなど）が入っている。前に入れた `merge-gate.json` が残っているときは、ひな形を見て足りないものを足す。ほかに AI だけで変えさせたくない場所があれば書く（パスの先頭。例: `"deploy/"`）。設計書と Q&A の記録は書かない（関門を通れば AI がマージしてよい。2027-01-01 に決めた）。
+3. 決まりと記録の形も、ひな形（`~/.claude/skills/new-project/template/`）に合わせる。今ある文は消さず、足りないものだけを足す。
+   - `CLAUDE.md` 2 章の「develop 向けの PR のマージ」と「まとめ用ブランチ（batch/〜）」。「Claude はマージしない」と書いてあれば、そこを直す。main をリリース用にするなら、既定のブランチが develop かも確かめる（main のままだと、main 向けの PR も、関門を通れば安全フックは止めない。変えるのはユーザー）。
+   - Q&A の一覧を作っているリポジトリ: `scripts/gen-qa-index.sh` と、`.gitattributes` の `docs/04_qa_log.md merge=union`。
+   - 1 つの大きな設計書に並行して書き足しているリポジトリ: 章ごとの `basic_〜.md` に分け、元のファイルは目次にする。文と章の番号は変えない。別の PR にする。
+4. `bash .github/ci/run.sh all`（今の CI を使うなら、そのテスト）で確かめ、PR を作る。**この PR はユーザーがマージする。**
+5. 次の PR を 1 つ出し、`gh pr checks <番号>` に `ci-ok` が出て成功することを確かめる。
+6. ユーザーに、GitHub の側でも `ci-ok` を必須にしてもらう（Public か有料プランだけ。Claude は ruleset を変えない）。
+   - ruleset がまだない: ユーザーが自分のターミナルで `bash ~/.claude/skills/new-project/scripts/protect-existing-repos.sh` を流す。既定のブランチと（あれば）develop に `ci-ok` を出す CI があり、動いた結果もあれば、必須のチェックも一緒にかかる。
+   - ruleset がある: 同じスクリプトが、`ci-ok` が必須でないリポジトリを知らせる（今ある ruleset は書き換えない）。GitHub の Settings → Rules → Rulesets → `protect-main-develop` で「Require status checks to pass」をオンにし、「Add checks」で `ci-ok`（GitHub Actions）を選び、「Do not require status checks on creation」もオンにして保存する。「Require branches to be up to date before merging」はオフのまま（1 つ入るたびに、ほかの PR を全部流し直すことになるため）。
+   - そのあと `gh pr checks <番号> --required` に `ci-ok` が出れば、効いている。
 
-`.github/workflows/` を含む push は、gh のトークンに Workflows の権限がないと GitHub に断られる。断られたら、そのままユーザーに伝える。
+`.github/workflows/` を含む push は、gh のトークンに Workflows の権限がないと GitHub に断られる。断られたら、そのままユーザーに伝え、その push はユーザーにしてもらう。CI のファイルは、push した時点で、レビューやマージの前に動き始める。だから、次の順で頼む。
+
+1. **先に、ユーザー自身に差分を読んでもらう**: `git diff origin/<向き先>...<先頭のコミットの SHA> -- .github/`。見るところは `on:`・`permissions:`（`write` がないか）・`secrets`・足した Action・`run`。何を変えたかの説明も添える。`run` や `uses: ./…` が `.github/` の外のファイルを呼ぶなら、その差分も読んでもらう。差分が空なら、比べる相手がずれているので、push せずに止める。
+2. 読んで問題がなければ、確かめたコミットだけを push してもらう: `git -c credential.helper= -c credential.https://github.com.helper= push https://github.com/<owner>/<repo>.git <同じ SHA>:refs/heads/<ブランチ>`。パスワードの欄には、そのリポジトリだけ・期限 1 日・Contents と Workflows が Read and write の一時的なトークンを入れる（終わったら消す）。ふつうの `git push` では、ユーザーのターミナルでも Claude 用のトークンが使われて、また断られる。
+3. 終わったら、Claude が `git fetch origin` してから続ける。
+
+Claude 用のトークンに Workflows の書き込みを足すよう勧めない（CI のファイルを自由に書き換えられると、関門を越えられるため）。

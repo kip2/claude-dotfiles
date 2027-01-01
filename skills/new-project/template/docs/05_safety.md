@@ -9,9 +9,10 @@ Claude Code が危険な操作をしないように、次の仕組みを重ね�
 | ③ 安全フック | 実行前にコマンド全体を検査し、危険なら止める | `~/.claude/hooks/guard-bash.sh` | 全体 |
 | ④ サンドボックス | OS レベルの隔離（bubblewrap） | `.claude/settings.json` の `sandbox` | このプロジェクト |
 | ⑤ git のフック | main / develop への直接の push・commit を拒否 | `.githooks/` | このリポジトリ（Claude 以外の操作にも効く） |
-| ⑥ GitHub のブランチ保護 | main / develop は PR でしか変更できない | GitHub の Rulesets（`.github/rulesets/`） | GitHub 上（Public か有料プランのみ） |
+| ⑥ GitHub のブランチ保護 | main / develop は PR でしか変更できず、CI の `ci-ok` が成功するまでマージできない | GitHub の Rulesets（`.github/rulesets/`） | GitHub 上（Public か有料プランのみ） |
 | ⑦ push 前の保護の確認 | push / PR 作成の前に⑥が有効かを確かめ、足りないとき・確認できないときは止める。Private で⑥がないときは毎回確認を出す | `~/.claude/hooks/check-remote-protection.sh`（③から呼ぶ） | 全体 |
-| ⑧ 権限を絞ったトークン | gh / git が使うトークンは、作業ブランチへの push と PR 作成だけができる（リポジトリの作成・設定の変更はできない） | GitHub の Fine-grained token | GitHub 上 |
+| ⑧ 権限を絞ったトークン | gh / git が使うトークンは、push・PR の作成・PR のマージだけができる（リポジトリの作成・設定の変更はできない。main / develop への直接の push は⑥が、条件を満たさないマージは⑥と⑨が止める）。Workflows の書き込みは付けない | GitHub の Fine-grained token | GitHub 上 |
+| ⑨ マージの関門 | Claude が develop 向けの PR をマージする前に、テスト・2 つのレビュー役の結果・CI がそろっているかを GitHub に問い合わせ、足りなければ止める。CI・安全設定・依存などを変える PR はユーザーに回す | ③と `.github/merge-gate.json`（[基本設計 8 章](02_design/basic_08_ci.md)） | このリポジトリ |
 
 ユーザー全体の層（②の一部と③）は、テンプレートリポジトリ `claude-project-template` から `~/.claude` に入れたもの。
 
@@ -59,4 +60,7 @@ Claude が実行する Bash コマンドは 1 つずつ bubblewrap の中で動�
 - 権限ルールとフックは文字列の照合なので、難読化されたコマンドは見逃す可能性がある。その場合はサンドボックスが最後の砦になる。
 - サンドボックスは **Bash コマンド** にかかる。Claude の Read / Edit ツールは権限ルールで制御している。
 - サンドボックスの外で動かすコマンド（git の通信系と一部の gh）は、どのホストにも通信できる。
-- Private リポジトリ（無料プラン）では、GitHub の画面からの直接の変更は防げない。
+- Private リポジトリ（無料プラン）では、GitHub の画面からの直接の変更も、CI が落ちている PR のマージも防げない。
+- マージの関門は、レビュー役の結果のコメントの形と中身の条件を見るだけで、レビューが本当に行われたかは確かめられない。
+- Claude 用のトークンに Workflows の書き込みを付けると、CI のファイルを push するだけで動かせるので、⑥と⑨では守りきれない。付けているなら外し、`.github/workflows/` を変える push はユーザーが行う。
+- `merge-gate.json` の `protect` は場所の一覧なので、書いていない場所は守れない。CI や権限に効くファイルを足すときは、`protect` にも足す。

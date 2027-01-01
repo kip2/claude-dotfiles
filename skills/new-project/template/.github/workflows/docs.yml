@@ -1,5 +1,6 @@
 # ドキュメントの点検。PR（develop・main・まとめ用ブランチ batch/〜 向け）と、develop・main への push で動く。
 #   - Q&A の一覧（docs/04_qa_log.md）が docs/qa/ の記録と合っているか（scripts/gen-qa-index.sh --check）
+# 同じ点検を ci.yml の static でも行う（GitHub の必須のチェックの ci-ok に含めるため）。ここは、何が古いかを見つけやすくするためのもの。
 # 落ちたら、表示された直し方のコマンド（bash scripts/gen-qa-index.sh）を流してコミットする。
 name: docs
 
@@ -16,6 +17,8 @@ jobs:
   qa-index:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Q&A の一覧が最新か
         run: bash scripts/gen-qa-index.sh --check

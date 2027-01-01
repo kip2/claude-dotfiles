@@ -5,7 +5,9 @@ description: 新しいプロジェクトを、ドキュメント一式（使う�
 
 # 新しいプロジェクトを始める
 
-雛形は `~/.claude/skills/new-project/template/`（プロジェクトのファイル一式）、`~/.claude/skills/new-project/template-claude/`（`.claude/` に入れる安全設定）、`~/.claude/skills/new-project/template-licenses/`（LICENSE の型：`MIT`・`Apache-2.0`・`GPL-3.0-only`）にある。
+雛形は `~/.claude/skills/new-project/template/`（プロジェクトのファイル一式）、`~/.claude/skills/new-project/template-claude/`（`.claude/` に入れる安全設定）、`~/.claude/skills/new-project/template-licenses/`（LICENSE の型：`MIT`・`Apache-2.0`・`GPL-3.0-only`）にある。言語ごとの CI の設定は `~/.claude/skills/new-project/ci-languages.md`。
+
+雛形には、人の手を要るものだけに絞って Claude がマージまで進める仕組み（CI・マージの関門・まとめ用ブランチ）が入っている。上げたあとの進め方は 6 章。
 
 ## 0. 前提の確認
 
@@ -23,6 +25,7 @@ AskUserQuestion などで、まとめて聞く。
 
 - プロジェクト名（ディレクトリ名と同じでよいか）
 - 何を作るかの一言説明（あとで要件定義で詳しくする。未定でもよい）
+- 使う言語とテストの道具（未定でもよい。最初のコードを書くときに、6 章の 3 で CI に入れる）
 - 通信を許可するドメインで、標準（npm・PyPI・GitHub）以外に必要なもの（例：LINE なら `api.line.me`、`api-data.line.me`）
 - GitHub に上げるか。上げるなら Public か Private か
   - Public：GitHub のブランチ保護も使える。ただし、コード・ドキュメント・Q&A ログがすべて公開される
@@ -74,7 +77,7 @@ AskUserQuestion などで、まとめて聞く。
 
    - 名前や説明に `/`・`&`・`\`・`"`・`$`・`` ` `` が入るときは、sed に入れず Edit ツールで直す。
    - `{{AUTHOR}}` は MIT の型（`LICENSE` または `LICENSE-MIT`）にだけある。名前は自由な文字列で記号が入りうるので、sed に入れず、Edit ツールで `{{AUTHOR}}` を `git config user.name` の値に直す。
-   - 置き換えたあと、`grep -rn '{{' --exclude-dir=.git .` で目印が残っていないことを確かめる。残っていたら Edit ツールで直す。
+   - 置き換えたあと、`grep -rn '{{[A-Z]' --exclude-dir=.git .` で目印が残っていないことを確かめる。残っていたら Edit ツールで直す。
    - 「（実装したら書く）」の節（`README.md`・`docs/03_usage.md`・`docs/development.md`）は、そのまま残す。実装が進んだら、雛形の CLAUDE.md の「1. 進め方」の 4・6 に従って埋める。
    - `README.md`（要点）と `docs/03_usage.md`（詳しい使い方）は使う人向け、`docs/development.md` は開発に参加する人向け（開発に必要なツール・ビルド・テスト・ドキュメント一覧・ブランチ運用・起動方法）。
 
@@ -139,14 +142,14 @@ AskUserQuestion などで、まとめて聞く。
    bash ~/.claude/skills/new-project/scripts/github-setup.sh --private  # Private
    ```
 
-   スクリプトが行うこと（ユーザーの操作は、上げる内容の確認の Enter だけ）：
-   - 全履歴の秘密情報の検査（gitleaks）と、上げる内容の確認
+   スクリプトが行うこと（ユーザーの操作は、上げる内容の確認の Enter と、CI のファイルの push が断られたときの代わりの push）：
+   - 全履歴の秘密情報の検査（gitleaks）と、上げる内容の確認（CI と関門の設定が雛形のままかも比べて見せる）
    - リポジトリの作成と origin の追加（管理用のトークンで）
-   - main / develop の最初の push（Claude 用のトークンで）
-   - ブランチ保護（ruleset）、シークレットスキャンの push 保護、Actions の権限、既定のブランチ（develop）、自動マージのオフ、マージしたら元のブランチを自動で消す設定。Private（無料プラン）では、ruleset と push 保護は飛ばして続ける
+   - main / develop の最初の push（Claude 用のトークンで。雛形には CI のファイルがあるので、そのトークンに Workflows の権限がなければ断られる。**頼む前に、そのときは一時的なトークンで push してもらうことを伝える**）
+   - ブランチ保護（ruleset。削除と強制 push の禁止・PR 必須・CI の `ci-ok` の成功が必須）、シークレットスキャンの push 保護、Actions の権限、既定のブランチ（develop）、自動マージのオフ、マージしたら元のブランチを自動で消す設定。Private（無料プラン）では、ruleset と push 保護は飛ばして続ける
    - 最後に、Claude の push 前の確認と同じものを実行して結果を表示する
    - 管理用のトークンがキーリングにないときは、作り方と保存のコマンドを表示して止まる。README の「管理用のトークン」の手順で 1 回だけ作ってもらい、もう一度実行してもらう。
-   - push で止まったときは、Claude 用のトークンの Repository access が「All repositories」になっているかを確かめてもらう（README の「Claude 用のトークン」）。
+   - push で止まったときは、Claude 用のトークンの Repository access が「All repositories」になっているかを確かめてもらう（README の「Claude 用のトークン」）。Workflows の権限がないと断られたときは、その push だけ、ユーザーが Claude 用とは別の一時的なトークンで行う。push のコマンドはスクリプトの画面に出る（上げるコミットの CI が雛形のままかも、その前にスクリプトが比べて見せる）。**Claude 用のトークンに Workflows の書き込みを足すよう勧めない**（CI のファイルを自由に書き換えられると、マージの関門を越えられるため）。
 4. ユーザーが「終わった」と言ったら、`bash ~/.claude/skills/safety-rules/scripts/show-rules.sh` の「GitHub」欄で、push 先の保護を確かめる。Public なら「有効」、Private なら「なし」になっていればよい。サンドボックスの中で「確認できない」と出たら、ユーザーに自分のターミナルで同じコマンドを実行してもらう。スクリプトが「うまくいかなかったもの」を表示していたら、その内容を聞いて対処する。
 5. 作業ブランチは Claude が push してよい（`git push -u origin docs/requirements`。確認が出る）。push の前に、安全フックが GitHub 側の保護を確かめる。足りなければ止まるので、表示された内容をユーザーに伝える。Private で保護がない場合は、毎回確認が出る。
 
@@ -159,8 +162,33 @@ AskUserQuestion などで、まとめて聞く。
 4. ユーザーに報告する。
    - 作ったもの
    - ブランチの状態（main / develop / 作業ブランチ）
-   - 次にやること（要件定義の相談から始める）
+   - 次にやること（要件定義の相談から始める。GitHub に上げたなら、6 章の流れで最初の PR を出す）
    - Claude Code を再起動するか `/hooks` を開くと、プロジェクトの設定が確実に読み込まれること
+
+## 6. 最初の PR から自動で回す（GitHub に上げた場合）
+
+雛形のまま上げれば、マージの関門・`ci-ok`・まとめ用ブランチの決まりは、最初の PR から効く。
+
+1. **下地を確かめる**
+   - `~/.claude/hooks/automation-repos.txt` に、そのリポジトリ（か `<持ち主>/*`）がある。なければ、develop 向けのマージは全部ユーザーが行う。足すかはユーザーが決める。
+   - 既定のブランチが develop（`gh repo view --json defaultBranchRef`）。main のままだと、main 向けの PR も関門を通れば安全フックが止めない。違っていたら、ユーザーに直してもらう。
+2. **最初の PR（要件定義・設計書・Q&A）**: `docs/requirements` から develop へ PR を出し、pr-gate スキルの手順で進める。`unit`・`integration`・`results` は `none` のままで通る。
+   - CI が終わったら `gh pr checks <番号> --required` を流し、`ci-ok` が出ることを確かめる（GitHub の側で必須になっている印）。出なければ、Public ではユーザーに ruleset を確かめてもらう。Private の無料プランでは出ない（守りは安全フックだけ）。
+   - 設計書と Q&A の記録だけの PR は、関門を通れば Claude がマージしてよい。
+3. **最初のコードの PR**: 小さなコードとテストを 1 つずつ書き、同じ PR で、`~/.claude/skills/new-project/ci-languages.md` の使う言語の欄を `.github/merge-gate.json` と `.github/workflows/ci.yml` に写す。
+   - コードがあるのに `unit` が `none` のままだと、CI が落ちる（書き忘れに気付くため）。`results` の書き忘れは道具が気付かないので、必ず一緒に書く。
+   - `docs/02_design/basic_07_testing.md` と `docs/development.md` の「テスト」も埋める。
+   - **この PR は `.github/` と依存を変えるので、ユーザーがマージする。** 本文の最初にそう書く。push が Workflows の権限で断られたら、push もユーザーに頼む（頼み方は pr-gate スキルの最後。先に CI の差分を読んでもらう）。
+4. **そのあと**: 決まりはプロジェクトの `CLAUDE.md` 2 章にある。
+
+   | PR | マージする人 |
+   |---|---|
+   | 機能・修正・設計書・Q&A（develop 向け） | 関門を全部通れば Claude |
+   | `.github/`・`.claude/`・`.githooks/`・`CLAUDE.md`・依存・テストや点検の設定を変えるもの、テストが減ったもの | ユーザー |
+   | main 向け（リリース） | ユーザー |
+   | `batch/〜` 向けの小さな PR | CI が全部成功し、`results-kept` が成功し（飛ばされたときの扱いは `CLAUDE.md`）、`hold` のラベルがなく、レビューで直すべき指摘がなければ Claude（フックが止めない条件もある。全部は `CLAUDE.md` 2 章の「まとめ用ブランチ」） |
+
+既にあるリポジトリをこの仕組みに乗せるときは、pr-gate スキルの「CI を入れる」に従う。
 
 ## 注意
 
