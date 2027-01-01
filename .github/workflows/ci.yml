@@ -5,7 +5,12 @@
 #   - .github/ を変える PR は、ユーザーがマージする
 #
 # 安全の決まり: 権限は contents: read だけ。secrets は使わない。pull_request_target は使わない。外部の Action は SHA で固定する。
-# ci-ok を develop / main の ruleset の必須のチェックにすると、GitHub の側でも止まる（設定はユーザーが行う）。
+# ci-ok は、develop / main の ruleset の必須のチェックにする（new-project の雛形の .github/rulesets/ には入っている。設定はユーザーが行う）。
+# 必須のチェックは、結果が出ないと PR がずっとマージできない。どの PR でも ci-ok が結果を出すように、次を守る。
+#   - on の pull_request に paths・paths-ignore を書かない。branches から develop・main を外さない
+#   - ci-ok の名前と if を変えない（if がないと、前のジョブが落ちたときに飛ばされ、飛ばされたジョブは成功と数えられる）
+#   - ジョブを足したら、ci-ok の needs にも足す（results-* は、減ったときに飛ばされるので入れない）
+#   - コミットメッセージに [skip ci] などを書かない（CI が動かず、結果が出ない。書いてしまったら、コミットを足して push する）
 name: CI
 
 on:

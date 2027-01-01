@@ -48,6 +48,10 @@ problems=()
 ruleset_file=".github/rulesets/protect-main-develop.json"
 [ -f "$ruleset_file" ] || ruleset_file="$HOME/.claude/skills/new-project/template/.github/rulesets/protect-main-develop.json"
 checker="$HOME/.claude/hooks/check-remote-protection.sh"
+lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ruleset-lib.sh"
+[ -f "$lib" ] || die "$lib が見つかりません"
+# shellcheck source=/dev/null
+. "$lib"
 
 # ---- 管理用トークン（キーリング）----
 # admin_token は export しない。gh を呼ぶときだけ、その 1 回の呼び出しに渡す
@@ -137,6 +141,7 @@ step "5. 最初の push（Claude 用のトークンで）"
 while ! git push --no-verify -u origin main develop; do
   note "push できませんでした。Claude 用のトークンの Repository access が「All repositories」になっているか確かめてください。"
   note "（GitHub の Settings → Developer settings → Fine-grained tokens → Claude 用のトークン → Edit）"
+  note "「workflow」の権限がないと出たら、同じ画面の Repository permissions で Workflows を Read and write にしてください（CI のファイルを上げるため）。"
   pause "確かめたら（もう一度 push します）"
 done
 ok "main と develop を push しました"
@@ -152,14 +157,28 @@ try_setting() { # try_setting <説明> <Private で断られうるか: yes|no> <
     ok "$label"
   elif [ "$visibility" = private ] && [ "$may_fail_private" = yes ]; then
     note "$label: Private（無料プラン）では使えないため飛ばしました"
+    return 1
   else
     note "$label: 失敗しました（$out）"
     problems+=("$label")
+    return 1
   fi
 }
 
-try_setting "ブランチ保護（ruleset）を登録" yes \
-  api -X POST "repos/$repo/rulesets" --input "$ruleset_file"
+# ci-ok を出す CI が develop にあるときだけ、ci-ok を必須のチェックにする（ないのに必須にすると、どの PR もマージできなくなる）
+has_ci_ok="$(local_ci_ok_state develop)"
+ruleset_tmp="$(mktemp)"
+if ruleset_json "$ruleset_file" "$has_ci_ok" >"$ruleset_tmp"; then
+  if try_setting "ブランチ保護（ruleset）を登録" yes \
+    api -X POST "repos/$repo/rulesets" --input "$ruleset_tmp" && [ "$has_ci_ok" != yes ]; then
+    note "どの PR でも ci-ok の結果を出す CI がないので、ci-ok は必須のチェックに入れていません（CI が落ちていても、GitHub の画面ではマージできます）"
+    problems+=("必須のチェック（ci-ok）。CI を入れてから、GitHub の画面で足す")
+  fi
+else
+  note "ブランチ保護の設定（$ruleset_file）が読めません"
+  problems+=("ブランチ保護（ruleset）を登録")
+fi
+command rm -f -- "$ruleset_tmp"
 try_setting "シークレットスキャンと push 保護を有効化" yes \
   api -X PATCH "repos/$repo" \
   -f 'security_and_analysis[secret_scanning][status]=enabled' \

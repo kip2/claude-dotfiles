@@ -35,6 +35,7 @@ if [ -n "$own_ci" ]; then
   echo "もう CI がある（$own_ci）ので、CI は写していない。"
   echo ".github/merge-gate.json の各段階の jobs に、今の CI のジョブの名前（GitHub の画面に出る名前。matrix は「名前 (値)」）を書き、run は消すこと。"
   echo "足りない段階（形式検証・秘密の検査など）は、今の CI にジョブを足す。"
+  echo "全部のジョブの結果をまとめる ci-ok（if: always() を付け、needs に results-* のほかの全部のジョブを並べる）がなければ足す。GitHub の必須のチェックに使う。"
   echo "テストの結果を比べるには、雛形の ci.yml の results-base・results-head・results-compare・results-kept の 4 つのジョブを今の CI に足し、merge-gate.json の results を書くこと（雛形: $src/workflows/ci.yml）。"
 else
   for f in merge-gate.json ci/run.sh ci/formal.sh ci/static.sh ci/secrets.sh ci/results.sh ci/compare-results.py workflows/ci.yml; do copy "$f"; done

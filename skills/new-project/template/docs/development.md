@@ -59,13 +59,28 @@ pnpm start
 CI: PR を作ると、GitHub Actions で単体テストと E2E テストが流れる。
 -->
 
+### CI とマージの関門を、使う言語に合わせる
+
+初めは、テストの段階（`unit`・`integration`）と、テストの結果の比べ（`results`）が `none`（流すものがない）になっている。最初のコードと一緒に、`.github/merge-gate.json` を書き換える。
+
+| 場所 | 書くもの |
+|---|---|
+| `stages.unit`・`stages.integration` | `none` を消し、`jobs`（`["unit"]` など）と `run`（テストのコマンド） |
+| `stages.static` の `run` | `bash .github/ci/static.sh && ` の後ろに、lint・型の検査・ビルド |
+| `results` | `none` を消し、`jobs`（`["results-kept"]`）・`run`・`coverage` |
+| `protect` | 使う道具の設定のうち、変えるとテストや点検が緩むもの |
+| `.github/workflows/ci.yml` | 言語の版をそろえる Action（`stage`・`results-base`・`results-head` の 3 か所に同じもの） |
+
+- 手元の確認: `bash .github/ci/run.sh all` と、`bash .github/ci/results.sh measure <リポジトリの外の新しいフォルダ>`（フォルダの `status` が `ok` なら測れている）。
+- この変更は `.github/` に触るので、ユーザーがマージする。そのあとの PR から、テストも関門で見るようになる。
+
 ## ドキュメント一覧
 
 | ドキュメント | 内容 |
 |---|---|
 | [../README.md](../README.md) | 使う人向けの概要（機能・動作環境・インストール・使い方の要点・ライセンス） |
 | [01_requirements.md](01_requirements.md) | 要件定義（何を作るか・なぜ作るか） |
-| [02_design/basic_design.md](02_design/basic_design.md) | 基本設計（全体構成・技術選定） |
+| [02_design/basic_design.md](02_design/basic_design.md) | 基本設計（全体構成・技術選定・CI とマージの関門）の目次。本文は同じフォルダの `basic_〜.md` に、章ごとに分けてある |
 | [02_design/detailed_design.md](02_design/detailed_design.md) | 詳細設計（モジュール・データ・処理の流れ） |
 | [03_usage.md](03_usage.md) | 使う人向けの詳しい使い方（起動・操作・設定・トラブル） |
 | [04_qa_log.md](04_qa_log.md) | Q&A ログの一覧（`scripts/gen-qa-index.sh` で作る。手で編集しない） |
@@ -89,10 +104,11 @@ git push -u origin feature/<内容>
 gh pr create --base develop --fill
 ```
 
-- PR のマージは GitHub の画面で人が行う。
+- PR では CI（`.github/workflows/ci.yml`）が動き、結果を `ci-ok` にまとめる。develop・main は、`ci-ok` が成功するまでマージできない（GitHub の ruleset）。
+- develop 向けの PR は、マージの関門を全部通れば Claude がマージしてよい（設計書と Q&A の記録も）。CI・安全設定・依存などを変える PR と、main 向けの PR は、人が GitHub の画面でマージする（条件は [../CLAUDE.md](../CLAUDE.md) 2 章、仕組みは [基本設計 8 章](02_design/basic_08_ci.md)）。
 - `main` / `develop` に直接 push・commit しようとすると、git のフック（`.githooks/`）が止める。
 
-並行する作業が 2 つ以上あるときは、まとめ用ブランチ `batch/<名前>` を develop から切り、各作業の PR を batch へ向ける。CI が通り、レビューで直すべき指摘がない PR は Claude が batch へマージしてよい。最後に `batch/<名前>` → `develop` の PR を 1 つ作り、それを人がマージする（詳しくは [../CLAUDE.md](../CLAUDE.md) の「まとめ用ブランチ」）。
+並行する作業が 2 つ以上あるときは、まとめ用ブランチ `batch/<名前>` を develop から切り、各作業の PR を batch へ向ける。CI が通り、レビューで直すべき指摘がない PR は Claude が batch へマージしてよい。最後に `batch/<名前>` → `develop` の PR を 1 つ作り、develop 向けの PR と同じ条件でマージする（詳しくは [../CLAUDE.md](../CLAUDE.md) の「まとめ用ブランチ」）。
 
 ```bash
 git switch -c batch/<名前> origin/develop
@@ -107,7 +123,7 @@ gh pr create --base batch/<名前> --fill
 
 | 記録 | 書く場所 | まとめ方 |
 |---|---|---|
-| Q&A ログ | `docs/qa/Q-XXX.md`（1 件 1 ファイル） | `bash scripts/gen-qa-index.sh` で一覧 `docs/04_qa_log.md` を作り直してコミットする。CI（`.github/workflows/docs.yml`）が `--check` で一覧が最新かを確かめる |
+| Q&A ログ | `docs/qa/Q-XXX.md`（1 件 1 ファイル） | `bash scripts/gen-qa-index.sh` で一覧 `docs/04_qa_log.md` を作り直してコミットする。CI（`static`）が `--check` で一覧が最新かを確かめる。並行する PR の行は、手元で取り込むと両方残る（`.gitattributes` の `merge=union`）。PR をマージする前に、向き先の最新を取り込んで作り直す |
 | 変更履歴 | `changes/<ブランチ名>.md`（PR ごとに 1 ファイル） | リリースのときに `bash scripts/collect-changes.sh <版>` で `CHANGELOG.md` へまとめる（かけらは消える）。`--preview` で未リリースの変更を見られる |
 
 ## Claude Code の起動方法（安全モード）
